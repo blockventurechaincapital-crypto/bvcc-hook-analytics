@@ -943,8 +943,9 @@ async function loadFromServer(){
       if(p.logoUri1 && p.currency1) tokenLogos[p.currency1.toLowerCase()]=p.logoUri1;
     }
 
-    // Status bar summary
-    document.getElementById('sm-pools').textContent=livePoolData.length||'0';
+    // Status bar summary — count only pools active within the window
+    const _lm=poolLastTsMap();
+    document.getElementById('sm-pools').textContent=livePoolData.filter(p=>isPoolActive(p,_lm)).length||'0';
     document.getElementById('sm-swaps').textContent=liveSwaps.length?liveSwaps.length.toLocaleString():'0';
     document.getElementById('sm-updated').textContent=new Date(d.timestamp||Date.now()).toLocaleTimeString();
 
@@ -1298,9 +1299,26 @@ const MOCK_SWAPS=Array.from({length:829},(_,i)=>{
   return{poolId:pool.id,blockNumber:cfg.deployBlock+Math.round(i*(50000/829)),chain:pool.chain,amount0:(Math.random()>0.5?1:-1)*Math.round(Math.random()*5000*(pool.decimals0===6?1e6:1e18/1e14)),amount1:-(Math.random())*1e18*.002,fee:pool.fee,currency0:pool.currency0,currency1:pool.currency1,decimals0:pool.decimals0,decimals1:pool.decimals1};
 });
 
+// Hide pools with no swap in the last N days — only surface active pools.
+const ACTIVE_WINDOW_DAYS=10;
+function poolLastTsMap(){
+  const m={};
+  for(const s of (liveSwaps||[])){
+    const ts=(s.timestamp||0)*1000;
+    const k=s.chain+':'+s.poolId;
+    if(ts>(m[k]||0)) m[k]=ts;
+  }
+  return m;
+}
+function isPoolActive(p,lastMap){
+  if(!isLiveData) return true;            // demo data: show everything
+  const cutoff=Date.now()-ACTIVE_WINDOW_DAYS*86400*1000;
+  return (lastMap[p.chain+':'+p.id]||0)>=cutoff;
+}
 function getDisplayPools(){
   const p=isLiveData?livePoolData:MOCK_POOLS;
   let f=selectedChain==='all'?p:p.filter(x=>x.chain===selectedChain);
+  if(isLiveData){const lm=poolLastTsMap();f=f.filter(x=>isPoolActive(x,lm));}
   if(poolSearch){
     const q=poolSearch.toLowerCase();
     f=f.filter(x=>(x.symbol0||'').toLowerCase().includes(q)||(x.symbol1||'').toLowerCase().includes(q)||

@@ -74,7 +74,7 @@ const ML_IFACE = new ethers.utils.Interface([
   'event ModifyLiquidity(bytes32 indexed id, address indexed sender, int24 tickLower, int24 tickUpper, int256 liquidityDelta, bytes32 salt)',
 ]);
 
-const POLL_INTERVAL_MS = 60_000; // 1 minute between polls per chain
+const POLL_INTERVAL_MS = 180_000; // 3 minutes between polls per chain (reduces Infura getLogs usage)
 // ─────────────────────────────────────────────────────────────────────────────
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }

@@ -24,11 +24,31 @@ const SWAP_ABI = [
   'event Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)'
 ];
 
+// PoolManager.Initialize — the pool's currencies straight from the chain, in their
+// real currency0/currency1 order. id/currency0/currency1 are indexed (topics 1-3).
+const INITIALIZE_ABI = [
+  'event Initialize(bytes32 indexed id, address indexed currency0, address indexed currency1, uint24 fee, int24 tickSpacing, address hooks, uint160 sqrtPriceX96, int24 tick)'
+];
+
 const FEE_IFACE = new ethers.utils.Interface(FEE_CALCULATED_ABI);
 const SWAP_IFACE = new ethers.utils.Interface(SWAP_ABI);
+const INIT_IFACE = new ethers.utils.Interface(INITIALIZE_ABI);
 
 const FEE_TOPIC = FEE_IFACE.getEventTopic('FeeCalculated');
 const SWAP_TOPIC = SWAP_IFACE.getEventTopic('Swap');
+const INITIALIZE_TOPIC = INIT_IFACE.getEventTopic('Initialize');
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+// Native currency per chain (address is the wrapped token's, used for display/logo
+// purposes only — the pool's real currency0 is the zero address). Same addresses as
+// NATIVE_WRAPPERS in the frontend and NATIVE_SYMS in reindex-pool-tokens.cjs.
+const NATIVE_TOKENS = {
+  ethereum: { address: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', symbol: 'ETH', decimals: 18 },
+  arbitrum: { address: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', symbol: 'ETH', decimals: 18 },
+  base:     { address: '0x4200000000000000000000000000000000000006', symbol: 'ETH', decimals: 18 },
+  bsc:      { address: '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c', symbol: 'BNB', decimals: 18 },
+};
 
 /**
  * Try to call symbol() and decimals() on an address.
@@ -47,11 +67,106 @@ async function tryGetTokenInfo(provider, address) {
   }
 }
 
+// Pools whose Initialize log was searched for in full and genuinely isn't there.
+// Only populated on a clean "not found" (never on an RPC error), so a flaky endpoint
+// doesn't permanently downgrade a pool to the heuristic. Process-lifetime only.
+const initLookupMissed = new Set();
+
+// How far back to walk in chunks when the RPC refuses a wide getLogs range. Covers
+// ~1M blocks behind the swap, which is where a recently-created pool's Initialize
+// lives; beyond that we give up and let the heuristic try.
+const INIT_CHUNK = 50000;
+const INIT_MAX_CHUNKS = 20;
+
+/**
+ * Resolve one on-chain currency into a token record. The zero address is the chain's
+ * NATIVE currency (ETH/BNB) — we store the WRAPPED token's address for it so the
+ * frontend's logos and swap/add-liq links work, exactly as reindex-pool-tokens.cjs does.
+ */
+async function currencyToToken(provider, currency, chainKey) {
+  if (currency.toLowerCase() === ZERO_ADDRESS) {
+    return NATIVE_TOKENS[chainKey] || null;
+  }
+  return tryGetTokenInfo(provider, currency);
+}
+
+/**
+ * Read the pool's currencies from its PoolManager `Initialize` event — the only source
+ * that cannot be fooled by a multi-hop tx, and the only one that settles the
+ * native-vs-wrapped currency0/currency1 ORDER without guessing.
+ *
+ * Returns { token0, token1 } in on-chain order, or null if the log can't be found
+ * (caller falls back to the Transfer heuristic).
+ */
+async function discoverTokensFromInitialize(provider, { poolId, poolManager, chainKey, fromBlock, toBlock }) {
+  if (!poolId || fromBlock == null || toBlock == null) return null;
+  if (initLookupMissed.has(poolId.toLowerCase())) return null;
+
+  const query = (from, to) => provider.getLogs({
+    address: poolManager,
+    topics: [INITIALIZE_TOPIC, poolId],
+    fromBlock: from,
+    toBlock: to,
+  });
+
+  let logs = null;
+  try {
+    logs = await query(fromBlock, toBlock);
+    if (logs.length === 0) {
+      // The whole range answered cleanly and the pool isn't in it — don't ask again.
+      initLookupMissed.add(poolId.toLowerCase());
+      return null;
+    }
+  } catch {
+    // Range too wide for this RPC. Walk backwards from the swap in chunks, since a pool
+    // is always initialized before (usually shortly before) the swap we're indexing.
+    for (let i = 0; i < INIT_MAX_CHUNKS; i++) {
+      const to = toBlock - i * INIT_CHUNK;
+      const from = Math.max(fromBlock, to - INIT_CHUNK + 1);
+      if (to < fromBlock) break;
+      try {
+        const chunk = await query(from, to);
+        if (chunk.length > 0) { logs = chunk; break; }
+      } catch { /* try the next chunk */ }
+      if (from === fromBlock) break;
+    }
+    if (!logs || logs.length === 0) return null;
+  }
+
+  try {
+    const parsed = INIT_IFACE.parseLog(logs[0]);
+    const [token0, token1] = await Promise.all([
+      currencyToToken(provider, parsed.args.currency0, chainKey),
+      currencyToToken(provider, parsed.args.currency1, chainKey),
+    ]);
+    if (!token0 || !token1) return null;
+    return { token0, token1 };
+  } catch (e) {
+    console.error('[parser] Failed to parse Initialize:', e.message);
+    return null;
+  }
+}
+
 /**
  * From a transaction receipt, discover the two pool tokens.
  * poolManager: chain-specific PoolManager address.
+ *
+ * opts: { poolId, fromBlock, toBlock } — when given, the pool's `Initialize` event is
+ * read first. That is authoritative; everything below it is guesswork that a multi-hop
+ * tx can defeat (real case: an ETH/USDC pool stored as USDC/ATH, 2026-08-23).
  */
-async function discoverTokens(provider, receipt, hookAddress, poolManager) {
+async function discoverTokens(provider, receipt, hookAddress, poolManager, chainKey, opts = null) {
+  if (opts) {
+    const fromInit = await discoverTokensFromInitialize(provider, {
+      poolId: opts.poolId,
+      poolManager,
+      chainKey,
+      fromBlock: opts.fromBlock,
+      toBlock: opts.toBlock ?? receipt.blockNumber,
+    });
+    if (fromInit) return fromInit;
+  }
+
   const hookLower = hookAddress.toLowerCase();
   const pmLower = poolManager.toLowerCase();
 
@@ -98,9 +213,26 @@ async function discoverTokens(provider, receipt, hookAddress, poolManager) {
 
   let candidates = erc20s.filter(t => pmRelated.has(t.address));
 
-  // If fewer than 2 PM-related tokens found, do not guess — return null.
-  // The pool will remain undiscovered until a cleaner tx comes along.
-  // Using a broad fallback risks picking up unrelated ERC20s from complex txs (e.g. routers).
+  // Native currency (ETH/BNB) never emits a Transfer log — it moves via msg.value,
+  // not an ERC20 event — so a clean single-hop swap on a native-currency pool can only
+  // ever surface ONE PM-related ERC20 here, never two. Without this, discoverTokens()
+  // returns null forever for every native pool (confirmed on two real ETH/USDC pools,
+  // 2026-07-19), even though the single candidate found is a confident match: it's the
+  // one ERC20 that moved to/from the PoolManager in the exact tx that emitted this
+  // pool's FeeCalculated event. Native always sorts as currency0 on-chain (0x0 is the
+  // lowest possible address), matching the "native forced first" convention already
+  // used in reindex-pool-tokens.cjs.
+  if (candidates.length === 1) {
+    const native = NATIVE_TOKENS[chainKey];
+    if (native && candidates[0].address !== native.address) {
+      return { token0: native, token1: candidates[0] };
+    }
+  }
+
+  // If fewer than 2 PM-related tokens found (and no native-currency match above),
+  // do not guess — return null. The pool will remain undiscovered until a cleaner tx
+  // comes along. Using a broad fallback risks picking up unrelated ERC20s from complex
+  // txs (e.g. routers).
   if (candidates.length < 2) return null;
 
   candidates.sort((a, b) => a.address.localeCompare(b.address));
@@ -166,6 +298,7 @@ function parseReceipt(receipt, hookAddress, poolManager, feeLog = null) {
       try {
         const parsed = SWAP_IFACE.parseLog(log);
         swapCandidates.push({
+          logIndex: log.logIndex,
           poolId: parsed.args.id,
           sender: parsed.args.sender,
           amount0: parsed.args.amount0.toString(),
@@ -181,13 +314,29 @@ function parseReceipt(receipt, hookAddress, poolManager, feeLog = null) {
     }
   }
 
-  // Match the Swap event whose poolId == feeData.poolId — prevents multi-hop
-  // tx contamination where another pool's Swap event is picked up.
+  // Match the Swap event whose poolId == feeData.poolId — prevents multi-hop tx
+  // contamination where another pool's Swap event is picked up.
+  //
+  // When the SAME pool is touched twice in one transaction (sandwich / JIT bots do this),
+  // poolId alone is ambiguous, so pair by log position: the hook emits FeeCalculated from
+  // beforeSwap, so the Swap we want is the FIRST one after it. Falling back to the nearest
+  // one before covers a hook that were to emit from afterSwap instead.
   let swapData = null;
   if (feeData && swapCandidates.length > 0) {
-    swapData = swapCandidates.find(
+    const samePool = swapCandidates.filter(
       s => s.poolId.toLowerCase() === feeData.poolId.toLowerCase()
-    ) || null;
+    );
+    if (samePool.length === 1 || targetLogIndex === null) {
+      swapData = samePool[0] || null;
+    } else if (samePool.length > 1) {
+      const after = samePool
+        .filter(s => s.logIndex != null && s.logIndex > targetLogIndex)
+        .sort((a, b) => a.logIndex - b.logIndex)[0];
+      const before = samePool
+        .filter(s => s.logIndex != null && s.logIndex < targetLogIndex)
+        .sort((a, b) => b.logIndex - a.logIndex)[0];
+      swapData = after || before || samePool[0];
+    }
   }
 
   return { feeData, swapData };
@@ -195,23 +344,34 @@ function parseReceipt(receipt, hookAddress, poolManager, feeLog = null) {
 
 /**
  * Determine swap direction and amounts.
+ *
+ * CRITICAL — sign convention. Uniswap v4 emits the SWAPPER's BalanceDelta:
+ *   negative = the swapper paid it in    → that side is the INPUT
+ *   positive = the swapper received it   → that side is the OUTPUT
+ * This is the OPPOSITE of v3, whose Swap event was signed from the pool's perspective.
+ * Reading it the v3 way swaps tokenIn/tokenOut on every single row. It goes unnoticed on
+ * fairly-priced swaps (both sides are worth about the same) and explodes on a manipulated
+ * pool: a real case valued a swap's LP fee at $4,208 instead of $17.
+ * Verified on ethereum tx logs 108-114 / 162-189, block 25802023.
  */
 function resolveSwapDirection(swapData, token0, token1) {
   const amount0 = BigInt(swapData.amount0);
   const amount1 = BigInt(swapData.amount1);
 
+  const abs = v => (v < 0n ? -v : v);
   let tokenIn, tokenOut, amountIn, amountOut;
 
-  if (amount0 > 0n) {
+  if (amount0 < 0n) {
+    // token0 went from the swapper into the pool
     tokenIn = token0.address;
     tokenOut = token1.address;
-    amountIn = ethers.utils.formatUnits(amount0.toString(), token0.decimals);
-    amountOut = ethers.utils.formatUnits((amount1 < 0n ? -amount1 : amount1).toString(), token1.decimals);
+    amountIn = ethers.utils.formatUnits(abs(amount0).toString(), token0.decimals);
+    amountOut = ethers.utils.formatUnits(abs(amount1).toString(), token1.decimals);
   } else {
     tokenIn = token1.address;
     tokenOut = token0.address;
-    amountIn = ethers.utils.formatUnits(amount1.toString(), token1.decimals);
-    amountOut = ethers.utils.formatUnits((amount0 < 0n ? -amount0 : amount0).toString(), token0.decimals);
+    amountIn = ethers.utils.formatUnits(abs(amount1).toString(), token1.decimals);
+    amountOut = ethers.utils.formatUnits(abs(amount0).toString(), token0.decimals);
   }
 
   return { tokenIn, tokenOut, amountIn, amountOut };
@@ -220,8 +380,10 @@ function resolveSwapDirection(swapData, token0, token1) {
 module.exports = {
   FEE_TOPIC,
   SWAP_TOPIC,
+  INITIALIZE_TOPIC,
   parseReceipt,
   discoverTokens,
+  discoverTokensFromInitialize,
   sqrtToPrice,
   resolveSwapDirection
 };

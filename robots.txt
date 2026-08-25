@@ -1,0 +1,39 @@
+# BVCC Hook Analytics — robots.txt
+# Analytics dashboard content is public and may be indexed and cited by AI search engines.
+
+User-agent: *
+Allow: /
+Disallow: /api/
+
+# AI / LLM crawlers — explicitly allowed
+User-agent: GPTBot
+Allow: /
+User-agent: OAI-SearchBot
+Allow: /
+User-agent: ChatGPT-User
+Allow: /
+User-agent: ClaudeBot
+Allow: /
+User-agent: anthropic-ai
+Allow: /
+User-agent: Claude-Web
+Allow: /
+User-agent: PerplexityBot
+Allow: /
+User-agent: Perplexity-User
+Allow: /
+User-agent: Google-Extended
+Allow: /
+User-agent: Applebot-Extended
+Allow: /
+User-agent: Amazonbot
+Allow: /
+User-agent: Meta-ExternalAgent
+Allow: /
+User-agent: CCBot
+Allow: /
+
+# Content-signal preferences (search + AI answers allowed, no model training)
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+
+Sitemap: https://analytics.blockventurechaincapital.com/sitemap.xml

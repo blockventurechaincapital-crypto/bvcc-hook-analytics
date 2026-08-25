@@ -44,6 +44,7 @@ db.exec(`
     feeApplied INTEGER,
     baseFee INTEGER,
     finalFee INTEGER,
+    chainFee INTEGER,
     gasLevel TEXT,
     penaltyApplied INTEGER,
     strategy TEXT,
@@ -111,6 +112,21 @@ db.exec(`
   }
 }
 
+// Migration: add chainFee (the fee actually charged on-chain, from the Swap event's
+// own `fee` field) to pre-existing swaps tables. Lets the dashboard tell whether a
+// pool's dynamic fee is really being applied by comparing chainFee vs finalFee
+// (the hook's computed fee) — they only match on pools initialized with the dynamic
+// fee flag; on static-fee pools the hook's number is cosmetic and chainFee stays at
+// the pool's fixed tier regardless. See BVCC pool 0x83fdf8b0... (static 500, hook
+// computes 250) vs 0x3237341f... (dynamic, hook and chain both land on 250).
+{
+  const cols = db.prepare("PRAGMA table_info(swaps)").all().map(c => c.name);
+  if (!cols.includes('chainFee')) {
+    console.log('[db] Migrating swaps table: adding chainFee column');
+    db.exec('ALTER TABLE swaps ADD COLUMN chainFee INTEGER');
+  }
+}
+
 // Prepared statements
 const stmts = {
   getState:   db.prepare('SELECT value FROM indexer_state WHERE key = ?'),
@@ -128,11 +144,11 @@ const stmts = {
     INSERT OR IGNORE INTO swaps
       (chain, txHash, block, timestamp, poolId, fromAddress, tokenIn, tokenOut,
        amountIn, amountOut, price, liquidity, tick, feeApplied,
-       baseFee, finalFee, gasLevel, penaltyApplied, strategy)
+       baseFee, finalFee, chainFee, gasLevel, penaltyApplied, strategy)
     VALUES
       (@chain, @txHash, @block, @timestamp, @poolId, @fromAddress, @tokenIn, @tokenOut,
        @amountIn, @amountOut, @price, @liquidity, @tick, @feeApplied,
-       @baseFee, @finalFee, @gasLevel, @penaltyApplied, @strategy)
+       @baseFee, @finalFee, @chainFee, @gasLevel, @penaltyApplied, @strategy)
   `)
 };
 

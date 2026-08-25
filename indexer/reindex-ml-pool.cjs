@@ -7,9 +7,10 @@ require('dotenv').config({ path: require('path').join(__dirname, '../.env') });
 const { ethers } = require('ethers');
 const { db, applyLiquidityDelta } = require('./db.cjs');
 
-const [,, chainKey, poolId] = process.argv;
+const [,, chainKey, poolId, fromBlockArg] = process.argv;
 if (!chainKey || !poolId) {
-  console.error('Usage: node reindex-ml-pool.cjs <chain> <poolId>');
+  console.error('Usage: node reindex-ml-pool.cjs <chain> <poolId> [fromBlock]');
+  console.error('  fromBlock: optional — pass the pool creation block to avoid scanning from deploy (huge on ETH).');
   process.exit(1);
 }
 
@@ -75,8 +76,9 @@ async function getProvider() {
 
 async function main() {
   const normalizedPoolId = poolId.toLowerCase();
+  const startBlock = fromBlockArg ? parseInt(fromBlockArg) : cfg.deployBlock;
   console.log(`\nRe-indexing ML events for ${chainKey} pool ${normalizedPoolId}`);
-  console.log(`Deploy block: ${cfg.deployBlock.toLocaleString()}\n`);
+  console.log(`Scan from block: ${startBlock.toLocaleString()}${fromBlockArg ? ' (pool creation)' : ' (deploy)'}\n`);
 
   const provider = await getProvider();
   const currentBlock = await provider.getBlockNumber();
@@ -91,18 +93,18 @@ async function main() {
 
   // Wipe existing positions for this pool only
   const deleted = db.prepare('DELETE FROM positions WHERE chain=? AND poolId=?').run(chainKey, normalizedPoolId);
-  console.log(`\nDeleted ${deleted.changes} position row(s) — re-fetching from block ${cfg.deployBlock.toLocaleString()}...\n`);
+  console.log(`\nDeleted ${deleted.changes} position row(s) — re-fetching from block ${startBlock.toLocaleString()}...\n`);
 
-  const totalChunks = Math.ceil((currentBlock - cfg.deployBlock) / cfg.chunkSize);
+  const totalChunks = Math.ceil((currentBlock - startBlock) / cfg.chunkSize);
   let chunk = 0;
   let totalLogs = 0;
 
-  for (let from = cfg.deployBlock; from <= currentBlock; from += cfg.chunkSize) {
+  for (let from = startBlock; from <= currentBlock; from += cfg.chunkSize) {
     const to = Math.min(from + cfg.chunkSize - 1, currentBlock);
     chunk++;
 
     if (chunk % 50 === 1) {
-      const pct = ((from - cfg.deployBlock) / (currentBlock - cfg.deployBlock) * 100).toFixed(1);
+      const pct = ((from - startBlock) / (currentBlock - startBlock) * 100).toFixed(1);
       console.log(`  chunk ${chunk}/${totalChunks} — block ${from.toLocaleString()} (${pct}%)`);
     }
 
@@ -155,7 +157,7 @@ async function main() {
 
   const totalL = final.reduce((s, p) => s + BigInt(p.liquidity), 0n);
   console.log(`\nTotal liquidity: ${totalL.toString()}`);
-  console.log(`Expected (from last swap): 94124985428445247`);
+  console.log('TVL will recompute from these positions on the next server cycle.');
 }
 
 main().catch(e => { console.error(e); process.exit(1); });

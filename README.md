@@ -38,7 +38,8 @@ This dashboard surfaces all on-chain activity across 4 deployed networks in real
 │  server.js  (Express)                               │
 │  GET /api/indexer → JSON (pools + swaps + prices)   │
 │  CoinGecko logo resolver · TVL via extsload         │
-│  token_logos.json  (persistent logo cache)          │
+│  Historical prices (price-history.js, hourly)       │
+│  token_logos.json · token_prices.json  (caches)     │
 └────────────────────┬────────────────────────────────┘
                      │ fetch('/api/indexer')
 ┌────────────────────▼────────────────────────────────┐
@@ -57,10 +58,11 @@ This dashboard surfaces all on-chain activity across 4 deployed networks in real
 | **4-chain support** | Arbitrum One · BNB Chain · Base · Ethereum |
 | **Continuous indexer** | SQLite-backed, chunk-safe progress (Ctrl+C resumable), 60s polling loop |
 | **Real on-chain data** | ethers.js v5 · `eth_getLogs` · FeeCalculated + Swap events |
-| **USD pricing** | CoinGecko ETH/BNB price · TVL via PoolManager storage slots |
-| **APR per pool** | 7-day window: `(fees7d / tvlUsd) × (365/7) × 100` using `finalFee` (includes bot penalty) |
+| **USD pricing** | Historical CoinGecko price per token, by chain + contract address (hourly) · TVL via PoolManager storage slots |
+| **APR per pool** | 7-day window: `(fees7d / tvlUsd) × (365/7) × 100`. LP fees are valued **from the swap's input token only** (`amountIn` × its historical price) and multiplied by the fee the chain actually charged |
 | **Token logos** | CoinGecko server-side → Trust Wallet → PancakeSwap → SushiSwap → letter fallback |
 | **Logo persistence** | `token_logos.json` — survives server restarts, atomic write |
+| **Price persistence** | `token_prices.json` — hourly price series per token, atomic write, incremental refresh |
 | **Pool deep-dive modal** | Stats · Swap Activity chart (24H/7D/30D/1Y/All) · Fee Revenue stacked bar · Gas donut · Top traders · Recent swaps |
 | **Fee Revenue chart** | Stacked bar: Base Fees (gold) + Bonus Fees (green) per day |
 | **Bot Penalty KPI** | Count + rate + `+$X extra LP yield` — only counts swaps with `penaltyApplied=true` |
@@ -196,6 +198,7 @@ server.js (Express)
     │     Calculates TVL via PoolManager extsload
     │     Calculates volume24h, fees7d, apr7d per pool
     │     Resolves token logos (CoinGecko → cached in token_logos.json)
+    │     Primes historical token prices (CoinGecko → token_prices.json)
     │     Returns JSON consumed by frontend
     │
     └─ GET / → serves BVCC Hook Analytics.html
@@ -214,7 +217,7 @@ server.js (Express)
 | Server | [Express.js](https://expressjs.com/) |
 | Config | [dotenv](https://github.com/motdotla/dotenv) |
 | Fonts | Inter + JetBrains Mono (Google Fonts) |
-| Logo prices | CoinGecko API (free tier) |
+| Logos & prices | CoinGecko API (free tier; set `COINGECKO_API_KEY` for the demo tier) |
 | i18n | Vanilla JS — `data-i18n` attributes + TRANSLATIONS object |
 
 ---
@@ -225,9 +228,13 @@ server.js (Express)
 bvcc-hook-analytics/
 ├── BVCC Hook Analytics.html    ← main dashboard (single HTML file)
 ├── server.js                   ← Express server + /api/indexer + logo resolver
+├── price-history.js            ← historical token prices (CoinGecko, hourly, cached)
 ├── .env.example                ← RPC config template (copy to .env)
 ├── package.json
 ├── nginx.conf                  ← VPS Nginx snippet
+├── robots.txt                  ← crawler policy (AI crawlers allowed, /api/ disallowed)
+├── llms.txt                    ← project summary for LLM/AI search engines
+├── sitemap.xml
 ├── assets/
 │   ├── images/
 │   │   ├── logo.png
@@ -240,10 +247,15 @@ bvcc-hook-analytics/
     ├── parser.cjs              ← receipt parser (FeeCalculated + Swap)
     ├── db.cjs                  ← SQLite schema + helpers
     ├── reindex-ml-pool.cjs     ← maintenance: re-index ModifyLiquidity for one pool
+    ├── reindex-pool-tokens.cjs ← maintenance: fix a pool's mis-detected token pair
+    ├── fix-swap-direction.cjs  ← one-shot migration: v4 tokenIn/tokenOut sign fix
+    ├── diag-pool.cjs           ← diagnostics: prove a pool's real currencies via poolId hash
+    ├── diag-tvl.cjs            ← diagnostics: why a pool's TVL is wrong
+    ├── diag-fee-opt.cjs        ← analysis: swap-size distribution + optimal base fee
     └── package.json
 ```
 
-> `bvcc_indexer.db` and `token_logos.json` are generated at runtime and excluded from the repository.
+> `bvcc_indexer.db`, `token_logos.json` and `token_prices.json` are generated at runtime and excluded from the repository.
 
 ---
 

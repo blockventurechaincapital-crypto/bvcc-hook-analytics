@@ -6,9 +6,13 @@ indexer/node_modules/
 indexer/bvcc_indexer.db
 indexer/bvcc_indexer.db-shm
 indexer/bvcc_indexer.db-wal
+indexer/bvcc_indexer.db.bak-*
 
 # Token logo cache (auto-regenerated on startup)
 token_logos.json
+
+# Historical token price cache (auto-regenerated, but expensive to refetch)
+token_prices.json
 
 # Environment variables
 .env

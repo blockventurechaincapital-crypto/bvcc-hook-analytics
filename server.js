@@ -5,6 +5,7 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
 const { ethers } = require('./indexer/node_modules/ethers');
+const { CG_PLATFORM, priceAt, primePrices } = require('./price-history');
 
 // PoolManager: read storage slots directly via extsload (Uniswap v4 standard)
 const PM_ABI = ['function extsload(bytes32 slot) external view returns (bytes32)'];
@@ -136,15 +137,44 @@ async function fetchPrices() {
 }
 
 /**
- * Estimate USD value of a single swap row.
- * Uses stablecoin detection first, then native token price.
+ * STRICT input-side USD value — the ONLY valid basis for LP / base / dynamic / penalty fees.
+ *
+ * Priced from the input token's contract address at the swap's own timestamp. Deliberately no
+ * symbol-based fallback (a token whose symbol reads "ETH" or "USDC" is not necessarily either)
+ * and deliberately no fallback to the output side: valuing a swap by what came out and then
+ * charging the LP fee against that figure inflates fees without bound.
+ *
+ * Returns null when the input token cannot be priced — the swap is then left out of fee math.
+ */
+function swapInputUsdValue(swap) {
+  if (!swap || !swap.tokenIn || !swap.amountIn || !swap.timestamp) return null;
+  const amt = parseFloat(swap.amountIn);
+  if (!isFinite(amt) || amt <= 0) return null;
+  const px = priceAt(swap.chain, swap.tokenIn, swap.timestamp);
+  if (px == null) return null;
+  return amt * px;
+}
+
+/**
+ * BEST-EFFORT USD value — volume and swap-size display only, never fees.
+ * Falls back to the output side and then to the symbol tables, so volume coverage stays as
+ * wide as it is today even for tokens CoinGecko does not list.
  */
 function swapUsdValue(swap, pool, prices) {
-  if (!swap.amountIn || !swap.amountOut) return null;
+  const strict = swapInputUsdValue(swap);
+  if (strict != null) return strict;
+
+  if (!pool || !swap.amountIn || !swap.amountOut) return null;
 
   const inAmt  = parseFloat(swap.amountIn);
   const outAmt = parseFloat(swap.amountOut);
   if (isNaN(inAmt) || isNaN(outAmt)) return null;
+
+  // Output side, still priced by contract address
+  if (swap.tokenOut && swap.timestamp) {
+    const pxOut = priceAt(swap.chain, swap.tokenOut, swap.timestamp);
+    if (pxOut != null) return outAmt * pxOut;
+  }
 
   const inSym  = (swap.tokenIn  === pool.token0_address ? pool.token0_symbol : pool.token1_symbol)?.toUpperCase();
   const outSym = (swap.tokenOut === pool.token0_address ? pool.token0_symbol : pool.token1_symbol)?.toUpperCase();
@@ -160,6 +190,34 @@ function swapUsdValue(swap, pool, prices) {
   if (outNative && prices[outNative]) return outAmt * prices[outNative];
 
   return null;
+}
+
+/**
+ * Fee the PoolManager actually charged, in pips (1e-6).
+ *
+ * On a pool created without the dynamic-fee flag the hook still emits FeeCalculated but the
+ * chain ignores it and charges the static tier, so `chainFee` is the ground truth wherever the
+ * indexer captured it. Rows indexed before that column existed have it NULL and fall back to
+ * the hook's own number.
+ */
+function effectiveFeePips(s) {
+  const cf = Number(s.chainFee);
+  if (s.chainFee != null && Number.isFinite(cf)) return cf;
+  return Number(s.finalFee || s.baseFee || 0);
+}
+
+/** True when the chain charged something other than what the hook computed (static-fee pool). */
+function isStaticFeeSwap(s) {
+  return s.chainFee != null && Number(s.chainFee) !== Number(s.finalFee);
+}
+
+/**
+ * Bot penalty in pips that actually reached the LPs — zero on static-fee pools, where the
+ * hook's penalty is cosmetic and nobody ever paid it.
+ */
+function bonusFeePips(s) {
+  if (isStaticFeeSwap(s)) return 0;
+  return Math.max(0, Number(s.finalFee || 0) - Number(s.baseFee || 0));
 }
 
 /**
@@ -274,7 +332,7 @@ const LOGOS_FILE = path.join(__dirname, 'token_logos.json');
 const tokenLogoCache = fs.existsSync(LOGOS_FILE)
   ? JSON.parse(fs.readFileSync(LOGOS_FILE, 'utf8'))
   : {};
-const CG_PLATFORM = { arbitrum: 'arbitrum-one', bsc: 'binance-smart-chain', base: 'base', ethereum: 'ethereum' };
+// CG_PLATFORM (chain -> CoinGecko asset platform) is imported from ./price-history
 
 function saveLogoCache() {
   fs.writeFileSync(LOGOS_FILE + '.tmp', JSON.stringify(tokenLogoCache, null, 2));
@@ -365,6 +423,17 @@ app.get('/', (req, res) => {
   res.sendFile(HTML_FILE);
 });
 
+// GEO / crawler files (served from repo root — Express has no static root)
+app.get('/robots.txt', (req, res) => {
+  res.type('text/plain; charset=utf-8').sendFile(path.join(__dirname, 'robots.txt'));
+});
+app.get('/llms.txt', (req, res) => {
+  res.type('text/plain; charset=utf-8').sendFile(path.join(__dirname, 'llms.txt'));
+});
+app.get('/sitemap.xml', (req, res) => {
+  res.type('application/xml; charset=utf-8').sendFile(path.join(__dirname, 'sitemap.xml'));
+});
+
 /* ══════════════════════════════════════════
    BACKGROUND CACHE — built once, refreshed every 60s
    The API endpoint returns instantly from cache instead of
@@ -403,8 +472,43 @@ async function buildPayload() {
       if (!tip) return 0;
       return nowSec - (tip - s.block) * (BLOCK_SEC[s.chain] || 12);
     }
-    const rawSwaps = db.prepare('SELECT * FROM swaps LIMIT 20000').all();
+    // ORDER BY matters: without it SQLite returns rowid order, so once the table grows past
+    // the LIMIT we would keep the OLDEST 20k rows and every 24h window would silently empty.
+    const rawSwaps = db.prepare('SELECT * FROM swaps ORDER BY timestamp DESC LIMIT 20000').all();
     rawSwaps.sort((a, b) => estimateTs(b) - estimateTs(a)); // most recent first
+
+    // Pool lookup — used by the valuation pass below and by the swap payload further down
+    const poolLookup = {};
+    for (const p of rawPools) {
+      poolLookup[p.chain + ':' + p.poolId] = p;
+    }
+
+    // Historical token prices by chain + contract address. One series per token, fetched in
+    // <=90 day windows because CoinGecko degrades anything wider to daily granularity.
+    const priceTokens = [];
+    for (const p of rawPools) {
+      if (p.token0_address) priceTokens.push({ chain: p.chain, address: p.token0_address, symbol: p.token0_symbol });
+      if (p.token1_address) priceTokens.push({ chain: p.chain, address: p.token1_address, symbol: p.token1_symbol });
+    }
+    const oldestTs = rawSwaps.reduce((m, s) => (s.timestamp && s.timestamp < m ? s.timestamp : m), nowSec);
+    await primePrices(priceTokens, oldestTs);
+
+    // Value every swap once per cycle — this used to run three times per row — and derive the
+    // LP fee split here so the rule exists in exactly one place, server and frontend alike.
+    const usdBySwap = new Map();
+    for (const s of rawSwaps) {
+      const strict = swapInputUsdValue(s);
+      usdBySwap.set(s.id, {
+        strict,
+        best:    swapUsdValue(s, poolLookup[s.chain + ':' + s.poolId], prices),
+        lpFee:   strict == null ? null : strict * (effectiveFeePips(s) / 1_000_000),
+        lpBonus: strict == null ? null : strict * (bonusFeePips(s)     / 1_000_000),
+      });
+    }
+    const usdIn   = s => usdBySwap.get(s.id)?.strict  ?? null;
+    const usdBest = s => usdBySwap.get(s.id)?.best    ?? null;
+    const lpFee   = s => usdBySwap.get(s.id)?.lpFee   ?? null;
+    const lpBonus = s => usdBySwap.get(s.id)?.lpBonus ?? null;
 
     const pools = await Promise.all(rawPools.map(async p => {
       const ps = rawSwaps.filter(s => s.poolId === p.poolId && s.chain === p.chain);
@@ -417,20 +521,20 @@ async function buildPayload() {
       const cutoffTs7d = nowSec - 7 * 86400;
       const swaps7d = ps.filter(s => estimateTs(s) >= cutoffTs7d);
 
-      // Volume 24h in USD + fees collected by LPs (using finalFee = includes bot penalty)
+      // Volume 24h — best-effort valuation, may fall back to the output side
       let volume24h = null;
-      let fees7d = null;
       for (const s of swaps24h) {
-        const usd = swapUsdValue(s, p, prices);
-        if (usd != null) {
-          volume24h = (volume24h || 0) + usd;
-        }
+        const usd = usdBest(s);
+        if (usd != null) volume24h = (volume24h || 0) + usd;
       }
+
+      // Fees collected by LPs — STRICT input-side value x the fee the chain actually charged.
+      // A swap whose input token has no historical price is excluded rather than guessed at.
+      let fees7d = null;
       for (const s of swaps7d) {
-        const usd = swapUsdValue(s, p, prices);
-        if (usd != null) {
-          fees7d = (fees7d || 0) + usd * ((s.finalFee || s.baseFee || 0) / 1_000_000);
-        }
+        const f = lpFee(s);
+        if (f == null) continue;
+        fees7d = (fees7d || 0) + f;
       }
 
       // TVL — prefer actual positions (accurate) over virtual reserves fallback
@@ -453,6 +557,16 @@ async function buildPayload() {
         ? (fees7d / tvl.tvlUsd) * (365 / 7) * 100
         : null;
 
+      // Dynamic fee sanity check — compares the fee the hook computed (finalFee) against
+      // the fee the PoolManager actually charged (chainFee, from the Swap event itself).
+      // They only match on pools initialized with the dynamic-fee flag; on a pool created
+      // with a fixed fee tier, the hook still emits FeeCalculated but the chain ignores it
+      // and always charges the static tier — the hook's number becomes purely cosmetic.
+      // Real case: BVCC ETH/USDC pool 0x83fdf8b0... (static 500) vs 0x3237341f... (dynamic).
+      const latestWithChainFee = ps.find(s => s.chainFee != null);
+      const feeMode = !latestWithChainFee ? 'unknown'
+        : (Number(latestWithChainFee.chainFee) === Number(latestWithChainFee.finalFee) ? 'dynamic' : 'static');
+
       return {
         id: p.poolId,
         chain: p.chain,
@@ -465,6 +579,8 @@ async function buildPayload() {
         decimals0: p.token0_decimals,
         decimals1: p.token1_decimals,
         fee: ps.length ? ps[0].baseFee : null,
+        feeMode,
+        chainFee: latestWithChainFee ? latestWithChainFee.chainFee : null,
         blockNumber: p.discovered_at,
         volume24h,
         volume24hSwaps: swaps24h.length,
@@ -477,12 +593,6 @@ async function buildPayload() {
         logoUri1,
       };
     }));
-
-    // Build pool lookup for symbol resolution
-    const poolLookup = {};
-    for (const p of rawPools) {
-      poolLookup[p.chain + ':' + p.poolId] = p;
-    }
 
     const swaps = rawSwaps.map(s => {
       const pool = poolLookup[s.chain + ':' + s.poolId];
@@ -499,6 +609,7 @@ async function buildPayload() {
         txHash:         s.txHash,
         baseFee:        s.baseFee,
         finalFee:       s.finalFee,
+        chainFee:       s.chainFee ?? null,
         gasLevel:       s.gasLevel,
         penaltyApplied: !!s.penaltyApplied,
         strategy:       s.strategy,
@@ -508,7 +619,12 @@ async function buildPayload() {
         tokenOutSym:    symOut,
         amount0:        s.amountIn  ?? null,
         amount1:        s.amountOut ?? null,
-        usdValue:       swapUsdValue(s, pool, prices) ?? null,
+        usdValue:       usdBest(s),   // best-effort — volume / swap-size display
+        usdValueIn:     usdIn(s),     // strict input-side — the only valid basis for fee math
+        // LP fee split, already in USD. lpFeeUsd is what the LPs earned on this swap;
+        // lpBonusUsd is the slice of it that came from the bot penalty (0 on static-fee pools).
+        lpFeeUsd:       lpFee(s),
+        lpBonusUsd:     lpBonus(s),
       };
     });
 
@@ -559,12 +675,22 @@ app.listen(PORT, '127.0.0.1', () => {
   console.log(`[server] BVCC Hook Analytics → http://localhost:${PORT}`);
   console.log(`[server] DB: ${DB_PATH}`);
 
-  // Warm cache immediately, then refresh every 60s in background
+  // Warm cache immediately, then refresh every 60s in background.
+  // Guarded against overlap: a cold start has to back-fill price history and can easily run
+  // longer than the 60s interval, and two concurrent passes would double the CoinGecko calls.
+  let refreshing = false;
   async function refreshCache() {
-    const payload = await buildPayload();
-    if (payload) {
-      indexerCache = payload;
-      console.log(`[server] Cache refreshed — ${payload.swaps.length} swaps, ${payload.pools.length} pools`);
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const payload = await buildPayload();
+      if (payload) {
+        indexerCache = payload;
+        const priced = payload.swaps.filter(s => s.usdValueIn != null).length;
+        console.log(`[server] Cache refreshed — ${payload.swaps.length} swaps (${priced} priced for fees), ${payload.pools.length} pools`);
+      }
+    } finally {
+      refreshing = false;
     }
   }
 

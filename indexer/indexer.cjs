@@ -102,19 +102,67 @@ async function getWorkingProvider(chainKey) {
 }
 
 /**
- * Fetch FeeCalculated logs in chunked ranges for one chain.
+ * Wraps the chain's RPC list so a failed getLogs can be retried on the next RPC
+ * instead of aborting the cycle.
+ *
+ * Without this, one RPC that answers eth_blockNumber but rejects eth_getLogs
+ * stalls a chain permanently: the chunk fails, progress is never saved, and the
+ * next cycle resolves the same RPC and asks for an even older range. That is how
+ * Ethereum sat on block 25,818,287 for a day — publicnode 403s anything outside
+ * its recent-block window ("Archive requests require a personal token"), so
+ * falling a few hours behind was enough to make catching up impossible.
+ *
+ * `provider` reflects the RPC currently in use, so callers must read it fresh
+ * after every getLogs rather than caching it.
  */
-async function fetchFeeEvents(chainKey, cfg, provider, fromBlock, toBlock) {
+function createRpcRotator(chainKey, startUrl) {
+  const urls = [startUrl, ...CHAINS[chainKey].rpcs.filter(u => u !== startUrl)];
+  let idx = 0;
+  let active = new ethers.providers.JsonRpcProvider(urls[0]);
+
+  return {
+    get provider() { return active; },
+    get url()      { return urls[idx]; },
+
+    /** Switch to the next RPC in the list. Returns false when exhausted. */
+    rotate() {
+      if (idx + 1 >= urls.length) return false;
+      idx++;
+      active = new ethers.providers.JsonRpcProvider(urls[idx]);
+      return true;
+    },
+
+    /** getLogs that retries the same range on the next RPC when one fails. */
+    async getLogs(filter, label) {
+      while (true) {
+        try {
+          return await active.getLogs(filter);
+        } catch (e) {
+          console.error(`  [${chainKey}] ${label} failed on ${urls[idx]}: ${e.message.slice(0, 120)}`);
+          if (!this.rotate()) throw e;
+          console.warn(`  [${chainKey}] retrying ${label} via ${urls[idx]}`);
+        }
+      }
+    },
+  };
+}
+
+/**
+ * Fetch FeeCalculated logs in chunked ranges for one chain.
+ * Returns { events, stalled } — `stalled` means a chunk exhausted every RPC, so
+ * the range was NOT fully scanned and progress stopped short of `toBlock`.
+ */
+async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
   const events = [];
   const { chunkSize, chunkDelay } = cfg;
   const stateKey = `last_block_${chainKey}`;
-  let failed = 0;
+  let stalled = false;
   // Cache block timestamps within this call to avoid redundant getBlock() calls
   const blockTsCache = new Map();
   async function getBlockTimestamp(blockNumber) {
     if (blockTsCache.has(blockNumber)) return blockTsCache.get(blockNumber);
     try {
-      const blk = await provider.getBlock(blockNumber);
+      const blk = await rot.provider.getBlock(blockNumber);
       const ts = blk?.timestamp ?? null;
       blockTsCache.set(blockNumber, ts);
       return ts;
@@ -124,18 +172,18 @@ async function fetchFeeEvents(chainKey, cfg, provider, fromBlock, toBlock) {
   for (let from = fromBlock; from <= toBlock; from += chunkSize) {
     const to = Math.min(from + chunkSize - 1, toBlock);
     try {
-      const logs = await provider.getLogs({
+      const logs = await rot.getLogs({
         address: cfg.hook,
         topics:  [FEE_TOPIC],
         fromBlock: from,
         toBlock:   to,
-      });
+      }, `getLogs chunk ${from}-${to}`);
 
       if (logs.length > 0) {
         console.log(`  [${chainKey}] chunk ${from}-${to}: ${logs.length} events`);
         for (const log of logs) {
           try {
-            const receipt = await provider.getTransactionReceipt(log.transactionHash);
+            const receipt = await rot.provider.getTransactionReceipt(log.transactionHash);
             if (!receipt) continue;
 
             const { feeData, swapData } = parseReceipt(receipt, cfg.hook, cfg.poolManager, log);
@@ -143,7 +191,14 @@ async function fetchFeeEvents(chainKey, cfg, provider, fromBlock, toBlock) {
 
             // Discover pool tokens if not yet known
             if (!poolExists(chainKey, feeData.poolId)) {
-              const tokens = await discoverTokens(provider, receipt, cfg.hook, cfg.poolManager);
+              // Pass the poolId + block range so the parser can read the pool's
+              // Initialize event (authoritative) before falling back to guessing
+              // the pair from the receipt's Transfers, which multi-hop txs poison.
+              const tokens = await discoverTokens(rot.provider, receipt, cfg.hook, cfg.poolManager, chainKey, {
+                poolId:    feeData.poolId,
+                fromBlock: cfg.deployBlock,
+                toBlock:   log.blockNumber,
+              });
               if (tokens) {
                 insertPool({
                   chain:            chainKey,
@@ -192,6 +247,7 @@ async function fetchFeeEvents(chainKey, cfg, provider, fromBlock, toBlock) {
               feeApplied:     feeData.finalFee,
               baseFee:        feeData.baseFee,
               finalFee:       feeData.finalFee,
+              chainFee:       swapData?.fee ?? null,
               gasLevel:       feeData.gasLevel,
               penaltyApplied: feeData.penaltyApplied ? 1 : 0,
               strategy:       feeData.strategy,
@@ -206,24 +262,24 @@ async function fetchFeeEvents(chainKey, cfg, provider, fromBlock, toBlock) {
       // Save progress only on success — failed chunks will be retried next cycle
       setState(stateKey, String(to));
     } catch (e) {
-      failed++;
-      if (failed <= 3) {
-        console.error(`  [${chainKey}] getLogs chunk ${from}-${to} failed: ${e.message.slice(0, 120)}`);
-      }
+      // Every RPC in the list failed this chunk (rot.getLogs already logged each
+      // attempt), or the chunk blew up while being processed.
+      console.error(`  [${chainKey}] chunk ${from}-${to} abandoned: ${e.message.slice(0, 120)}`);
+      stalled = true;
       break; // stop loop — retry from last saved position on next cycle
     }
 
     await sleep(chunkDelay);
   }
 
-  return events;
+  return { events, stalled };
 }
 
 /**
  * Fetch ModifyLiquidity logs from PoolManager for known pools.
  * Builds/updates the positions table so server.js can compute accurate TVL.
  */
-async function fetchMLEvents(chainKey, cfg, provider, fromBlock, toBlock) {
+async function fetchMLEvents(chainKey, cfg, rot, fromBlock, toBlock) {
   const poolIds = db.prepare('SELECT poolId FROM pools WHERE chain = ?').all(chainKey).map(r => r.poolId);
   if (!poolIds.length) {
     setState(`last_ml_block_${chainKey}`, String(toBlock));
@@ -231,19 +287,18 @@ async function fetchMLEvents(chainKey, cfg, provider, fromBlock, toBlock) {
   }
 
   const { chunkSize, chunkDelay } = cfg;
-  let failed = 0;
 
   for (let from = fromBlock; from <= toBlock; from += chunkSize) {
     const to = Math.min(from + chunkSize - 1, toBlock);
     try {
       let totalLogs = 0;
       for (const poolId of poolIds) {
-        const logs = await provider.getLogs({
+        const logs = await rot.getLogs({
           address: cfg.poolManager,
           topics:  [ML_TOPIC, poolId],   // exact match per pool — more reliable than OR array
           fromBlock: from,
           toBlock:   to,
-        });
+        }, `ML ${from}-${to} pool ${poolId.slice(0, 10)}`);
         for (const log of logs) {
           try {
             const { args } = ML_IFACE.parseLog(log);
@@ -266,8 +321,8 @@ async function fetchMLEvents(chainKey, cfg, provider, fromBlock, toBlock) {
       if (totalLogs) console.log(`  [${chainKey}] ML ${from}-${to}: ${totalLogs} LP events`);
       setState(`last_ml_block_${chainKey}`, String(to));
     } catch (e) {
-      failed++;
-      if (failed <= 3) console.error(`  [${chainKey}] ML getLogs ${from}-${to}: ${e.message.slice(0, 100)}`);
+      // Every RPC failed this chunk — rot.getLogs already logged each attempt.
+      console.error(`  [${chainKey}] ML chunk ${from}-${to} abandoned: ${e.message.slice(0, 100)}`);
       break; // stop loop — retry from last saved position on next cycle
     }
 
@@ -292,6 +347,9 @@ async function runChain(chainKey) {
         continue;
       }
       const { provider, rpcUrl } = conn;
+      // Start on the RPC that answered, but let a failed chunk fall through to
+      // the rest of the list instead of killing the whole cycle.
+      const rot = createRpcRotator(chainKey, rpcUrl);
 
       const currentBlock = await provider.getBlockNumber();
       const stateKey = `last_block_${chainKey}`;
@@ -310,16 +368,22 @@ async function runChain(chainKey) {
         console.log(`[${chainKey}] Scanning ${fromBlock.toLocaleString()} → ${currentBlock.toLocaleString()} via ${rpcUrl}`);
       }
 
-      const events = await fetchFeeEvents(chainKey, cfg, provider, fromBlock, currentBlock);
+      const { events, stalled } = await fetchFeeEvents(chainKey, cfg, rot, fromBlock, currentBlock);
 
       // Scan ModifyLiquidity events for accurate TVL (separate progress tracker)
       const mlLastBlock = parseInt(getState(`last_ml_block_${chainKey}`) || String(cfg.deployBlock - 1));
       const mlFromBlock  = mlLastBlock + 1;
       if (mlFromBlock <= currentBlock) {
-        await fetchMLEvents(chainKey, cfg, provider, mlFromBlock, currentBlock);
+        await fetchMLEvents(chainKey, cfg, rot, mlFromBlock, currentBlock);
       }
 
-      if (isBackfill) {
+      // Never report a range as covered when it was not: a stalled scan stops at
+      // the last saved block, so announcing "complete — 0 events" here is how a
+      // total RPC failure used to pass for an idle chain.
+      const reached = parseInt(getState(stateKey) || String(fromBlock - 1));
+      if (stalled) {
+        console.error(`[${chainKey}] STALLED at block ${reached.toLocaleString()} of ${currentBlock.toLocaleString()} — ${(currentBlock - reached).toLocaleString()} blocks still pending, ${events.length} events this cycle`);
+      } else if (isBackfill) {
         console.log(`[${chainKey}] Backfill complete up to block ${currentBlock.toLocaleString()} — ${events.length} events`);
       } else if (events.length === 0) {
         console.log(`[${chainKey}] No events in range.`);

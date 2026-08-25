@@ -1,0 +1,35 @@
+# BVCC Hook Analytics
+
+> Real-time on-chain analytics dashboard for the BVCC Dynamic Fee Hook — a Uniswap v4 hook that protects liquidity pools from MEV and bots and manages fees dynamically. The dashboard surfaces live pool discovery, swap volume, TVL, 7-day APR, dynamic fees and bot-penalty data across four networks (Arbitrum, BNB Chain, Base, Ethereum), indexed directly from on-chain events and refreshed every 60 seconds. Open source, bilingual English/Spanish.
+
+## Main page
+- [Dashboard](https://analytics.blockventurechaincapital.com/): Live 4-chain analytics — discovered pools, swap activity, chain distribution, bot activity, fee delta, recent swaps and per-chain overview.
+
+## Data API
+- [/api/indexer](https://analytics.blockventurechaincapital.com/api/indexer): JSON feed the dashboard consumes — pools, recent swaps, TVL, volume24h, fees7d and 7-day APR per pool.
+
+## What the BVCC Dynamic Fee Hook does
+- Protects Uniswap v4 liquidity pools from MEV bots and sandwich attacks.
+- Dynamically adjusts the swap fee based on gas price, volatility and trading patterns.
+- Penalizes bots with a higher final fee; the surplus goes to liquidity providers as extra yield.
+- Emits protocol-level anti-bot detection: `penaltyApplied=true` on every penalized swap.
+
+## Key facts
+- Networks: Arbitrum One, BNB Chain, Base, Ethereum Mainnet.
+- Data source: on-chain `FeeCalculated` and `Swap` events indexed via `eth_getLogs` (ethers.js v5), stored in SQLite, served by an Express API.
+- Metrics: pool TVL (USD, via PoolManager storage), 24h volume, 7-day APR `(fees7d / tvlUsd) × (365/7) × 100`, and bot-penalty rate/extra LP yield. LP fees are valued strictly from each swap's input token at its historical USD price (resolved by chain + contract address), never from the output side.
+- Refresh: dashboard auto-refreshes every 60 seconds.
+- Stack: single HTML file, vanilla JS, Chart.js, ethers.js, Express, SQLite (better-sqlite3). No build step.
+- Open source and self-hostable.
+- Status: live / production.
+
+## Deployed hook contracts
+- Arbitrum One (chain 42161): 0x2097d7329389264a1542Ad50802bB0DE84a650c4
+- BNB Chain (chain 56): 0x8a36d8408F5285c3F81509947bc187b3c0eFD0C4
+- Base (chain 8453): 0x2c56c1302B6224B2bB1906c46F554622e12F10C4
+- Ethereum Mainnet (chain 1): 0xF9CED7D0F5292aF02385410Eda5B7570b10b50c4
+
+## Related
+- [BVCC Dynamic Fee Hook](https://www.blockventurechaincapital.com/BVCC-hook.html): The hook this dashboard monitors.
+- [BlockVenture Chain Capital](https://www.blockventurechaincapital.com/): Parent company — DeFi infrastructure for Uniswap v4 (anti-bot hook, agent wallet, analytics).
+- [Source code](https://github.com/blockventurechaincapital-crypto): Open-source repositories.

@@ -95,8 +95,9 @@ async function currencyToToken(provider, currency, chainKey) {
  * that cannot be fooled by a multi-hop tx, and the only one that settles the
  * native-vs-wrapped currency0/currency1 ORDER without guessing.
  *
- * Returns { token0, token1 } in on-chain order, or null if the log can't be found
- * (caller falls back to the Transfer heuristic).
+ * Returns { token0, token1, initBlock } in on-chain order, or null if the log can't be
+ * found (caller falls back to the Transfer heuristic). `initBlock` is where the pool was
+ * created — the indexer backfills its ModifyLiquidity from there.
  */
 async function discoverTokensFromInitialize(provider, { poolId, poolManager, chainKey, fromBlock, toBlock }) {
   if (!poolId || fromBlock == null || toBlock == null) return null;
@@ -140,7 +141,7 @@ async function discoverTokensFromInitialize(provider, { poolId, poolManager, cha
       currencyToToken(provider, parsed.args.currency1, chainKey),
     ]);
     if (!token0 || !token1) return null;
-    return { token0, token1 };
+    return { token0, token1, initBlock: logs[0].blockNumber };
   } catch (e) {
     console.error('[parser] Failed to parse Initialize:', e.message);
     return null;

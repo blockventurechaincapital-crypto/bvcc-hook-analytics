@@ -688,6 +688,17 @@ app.listen(PORT, '127.0.0.1', () => {
         indexerCache = payload;
         const priced = payload.swaps.filter(s => s.usdValueIn != null).length;
         console.log(`[server] Cache refreshed — ${payload.swaps.length} swaps (${priced} priced for fees), ${payload.pools.length} pools`);
+
+        // Say it out loud when the fee math is running blind. A price series that stops being
+        // refreshed empties the Fee Revenue chart and zeroes APR while swap counts and volume
+        // (which fall back to symbols) keep looking perfectly healthy — easy to miss for days.
+        const dayAgo = Math.floor(Date.now() / 1000) - 86400;
+        const recent = payload.swaps.filter(s => s.timestamp >= dayAgo);
+        const blind = recent.filter(s => s.usdValueIn == null).length;
+        if (recent.length >= 10 && blind > recent.length / 2) {
+          console.warn(`[server] WARNING: ${blind}/${recent.length} swaps in the last 24h have no input-token price — `
+                     + `LP fees and APR are incomplete. Diagnose with: node diag-prices.js`);
+        }
       }
     } finally {
       refreshing = false;

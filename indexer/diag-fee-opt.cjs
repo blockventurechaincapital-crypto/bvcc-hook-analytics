@@ -19,8 +19,8 @@
  * another venue and are not in the DB. So the result is only valid for fees at or ABOVE the
  * current one, where every relevant trade is already in the data.
  *
- * Usage:  node diag-fee-opt.cjs <chain> <poolId> [competitorFeePct] [hookFeePct]
- *         defaults: competitor 0.30, hook 0.01
+ * Usage:  node diag-fee-opt.cjs <chain> <poolId> [competitorFeePct] [hookFeePct] [nowFeePips]
+ *         defaults: competitor 0.30, hook 0.01, nowFeePips = median charged in this pool
  */
 
 const path = require('path');
@@ -28,9 +28,9 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const { db } = require('./db.cjs');
 const { priceAt } = require('../price-history');
 
-const [, , chainKey, poolIdArg, compArg, hookArg] = process.argv;
+const [, , chainKey, poolIdArg, compArg, hookArg, nowFeeArg] = process.argv;
 if (!chainKey || !poolIdArg) {
-  console.error('Uso: node diag-fee-opt.cjs <chain> <poolId> [feeCompetidorPct] [feeHookPct]');
+  console.error('Uso: node diag-fee-opt.cjs <chain> <poolId> [feeCompetidorPct] [feeHookPct] [tarifaActualPips]');
   process.exit(1);
 }
 const poolId = poolIdArg.toLowerCase();
@@ -42,6 +42,17 @@ if (!pool) { console.error('pool no encontrado'); process.exit(1); }
 
 const rows = db.prepare('SELECT * FROM swaps WHERE chain=? AND poolId=? ORDER BY block, id').all(chainKey, poolId);
 console.log(`\n${pool.token0_symbol}/${pool.token1_symbol}  —  ${rows.length} swaps indexados\n`);
+
+// Tarifa que se esta cobrando HOY en este pool. Se lee de los propios swaps —
+// misma regla que server.js: manda chainFee cuando el indexer la capturo, porque
+// en un pool sin flag de fee dinamica el PoolManager ignora al hook.
+const median = (arr) => { const a = [...arr].sort((x, y) => x - y); return a.length ? a[Math.floor(a.length / 2)] : null; };
+const chargedPips = rows.map(r => r.chainFee ?? r.finalFee ?? r.baseFee).filter(v => v != null).map(Number);
+const NOW_PIPS = nowFeeArg ? Number(nowFeeArg) : median(chargedPips);
+if (NOW_PIPS == null) { console.error('no se puede deducir la tarifa actual; pasala como 5o argumento (en pips)'); process.exit(1); }
+const NOW = NOW_PIPS / 1e6;
+console.log(`tarifa actual del pool: ${NOW_PIPS} pips (${(NOW * 100).toFixed(3)}%)` +
+            `${nowFeeArg ? '  [forzada por argumento]' : '  [mediana de los swaps indexados]'}\n`);
 
 // Valor USD de cada swap por su lado de ENTRADA, igual que hace el servidor
 const swaps = [];
@@ -102,7 +113,7 @@ if (!slopes.length) { console.error('\nno se puede calibrar el impacto (faltan t
 slopes.sort((a, b) => a - b);
 const k = slopes[Math.floor(slopes.length / 2)];   // mediana: impacto por dolar
 console.log(`\npendiente de impacto calibrada: ${(k * 1e4).toFixed(4)} pb por cada $1  (n=${slopes.length})`);
-const nowCeiling = (COMP - HOOK - 0.00014) / k;
+const nowCeiling = (COMP - HOOK - NOW) / k;
 console.log(`techo actual estimado: $${fmt(nowCeiling)}`);
 
 // Sanity check: si la mayoria de los swaps YA superan el techo competitivo, entonces ese flujo
@@ -123,7 +134,9 @@ console.log('');
 console.log('=== OPTIMO ===');
 console.log('baseFee   pips   coste total   techo     n     volumen $    ingreso $');
 let best = null;
-for (let pips = 100; pips <= (COMP - HOOK) * 1e6 - 100; pips += 100) {
+// Empieza en la tarifa actual: por debajo de ella la distribucion esta censurada
+// (los trades que hoy no ganamos no estan en la BD) y el resultado no significaria nada.
+for (let pips = NOW_PIPS; pips <= (COMP - HOOK) * 1e6 - 100; pips += 100) {
   const f = pips / 1e6;
   const budget = COMP - HOOK - f;
   if (budget <= 0) break;
@@ -132,7 +145,7 @@ for (let pips = 100; pips <= (COMP - HOOK) * 1e6 - 100; pips += 100) {
   for (const s of organic) if (s.usd <= sMax) { vol += s.usd; n++; }
   const rev = vol * f;
   if (!best || rev > best.rev) best = { pips, f, sMax, vol, rev, n };
-  if (pips % 200 === 0 || pips === 100) {
+  {
     console.log(
       `${(f * 100).toFixed(3)}%`.padStart(7) + String(pips).padStart(7) +
       `${((f + HOOK) * 100).toFixed(3)}%`.padStart(14) +
@@ -144,11 +157,10 @@ console.log(`\n>>> OPTIMO: baseFee = ${best.pips} pips (${(best.f * 100).toFixed
 console.log(`    coste total al trader: ${((best.f + HOOK) * 100).toFixed(3)}%  (tu ${(best.f * 100).toFixed(3)}% + hook ${(HOOK * 100).toFixed(2)}%)`);
 console.log(`    techo de operacion: $${fmt(best.sMax)}   captura ${best.n}/${organic.length} swaps`);
 
-const now = 140 / 1e6;
-const nowBudget = COMP - HOOK - now;
+const nowBudget = COMP - HOOK - NOW;
 let nowVol = 0;
 for (const s of organic) if (s.usd <= nowBudget / k) nowVol += s.usd;
-const nowRev = nowVol * now;
-console.log(`\n    con tu baseFee actual (140 pips): $${fmt(nowRev)}`);
+const nowRev = nowVol * NOW;
+console.log(`\n    con tu baseFee actual (${NOW_PIPS} pips): $${fmt(nowRev)}`);
 console.log(`    con el optimo:                    $${fmt(best.rev)}   (${nowRev > 0 ? (best.rev / nowRev).toFixed(1) + 'x' : 'n/a'})`);
 console.log('\n(sobre el mismo historico; valido solo para tarifas IGUALES O MAYORES que la actual)\n');

@@ -212,6 +212,7 @@ async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
                   discovered_at:    log.blockNumber,
                 });
                 console.log(`  [${chainKey}] new pool: ${tokens.token0.symbol}/${tokens.token1.symbol} poolId=${feeData.poolId.slice(0, 14)}...`);
+                queueMLBackfill(chainKey, cfg, feeData.poolId, tokens.initBlock ?? null, log.blockNumber);
               }
             }
 
@@ -275,11 +276,76 @@ async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
   return { events, stalled };
 }
 
+// A pool only enters `pools` with its first hook swap, but its first mint always comes
+// BEFORE that swap — usually in a range the ML cursor already scanned without the pool.
+// Without this backfill the pool keeps zero positions forever and server.js falls back to
+// virtual reserves, which over-count concentrated liquidity (real case 2026-09-27: ETH/AAVE
+// `0x330747b7…` showed $22K TVL for ~$1K, mint 3,200 blocks before the first swap).
+const ML_BACKFILL_FALLBACK = 50000; // blocks before the first swap when Initialize wasn't found
+const mlBackfillKey = (chainKey, poolId) => `ml_backfill_${chainKey}_${poolId.toLowerCase()}`;
+
+/**
+ * Queue a one-off ModifyLiquidity scan for a newly discovered pool over [creation, ML cursor].
+ * The upper bound is frozen NOW: the regular ML pass covers everything after the cursor with
+ * the pool already included, so a retry later must not re-scan (and double-count) that part.
+ */
+function queueMLBackfill(chainKey, cfg, poolId, initBlock, swapBlock) {
+  const cursor = parseInt(getState(`last_ml_block_${chainKey}`) || String(cfg.deployBlock - 1));
+  const from = initBlock ?? Math.max(cfg.deployBlock, swapBlock - ML_BACKFILL_FALLBACK);
+  if (from > cursor) return;
+  setState(mlBackfillKey(chainKey, poolId), `${from}-${cursor}`);
+  console.log(`  [${chainKey}] ML backfill queued for ${poolId.slice(0, 14)}...: blocks ${from}-${cursor}${initBlock == null ? ' (Initialize not found, approximate start)' : ''}`);
+}
+
+/**
+ * Run the queued backfills. All logs of a pool are fetched first and applied in a single
+ * transaction — applyLiquidityDelta SUMS, so a half-applied range would corrupt positions.
+ * On RPC failure the job stays queued and is retried next cycle.
+ */
+async function runMLBackfills(chainKey, cfg, rot) {
+  const jobs = db.prepare('SELECT key, value FROM indexer_state WHERE key LIKE ?').all(`ml_backfill_${chainKey}_%`);
+  for (const { key, value } of jobs) {
+    const poolId = key.slice(`ml_backfill_${chainKey}_`.length);
+    const [from, to] = value.split('-').map(Number);
+    const logs = [];
+    try {
+      for (let f = from; f <= to; f += cfg.chunkSize) {
+        const t = Math.min(f + cfg.chunkSize - 1, to);
+        logs.push(...await rot.getLogs({
+          address: cfg.poolManager,
+          topics:  [ML_TOPIC, poolId],
+          fromBlock: f,
+          toBlock:   t,
+        }, `ML backfill ${f}-${t} pool ${poolId.slice(0, 10)}`));
+        await sleep(cfg.chunkDelay);
+      }
+    } catch (e) {
+      console.error(`  [${chainKey}] ML backfill ${poolId.slice(0, 14)}... deferred: ${e.message.slice(0, 100)}`);
+      continue;
+    }
+    const deltas = [];
+    for (const log of logs) {
+      try { deltas.push(ML_IFACE.parseLog(log).args); }
+      catch (e) { console.error(`  [${chainKey}] ML parse error: ${e.message.slice(0, 80)}`); }
+    }
+    db.transaction(() => {
+      for (const a of deltas) {
+        applyLiquidityDelta(chainKey, a.id.toLowerCase(), a.sender.toLowerCase(),
+          a.tickLower, a.tickUpper, a.salt, a.liquidityDelta.toString());
+      }
+      db.prepare('DELETE FROM indexer_state WHERE key = ?').run(key);
+    })();
+    console.log(`  [${chainKey}] ML backfill ${poolId.slice(0, 14)}...: ${logs.length} LP events in ${from}-${to}`);
+  }
+}
+
 /**
  * Fetch ModifyLiquidity logs from PoolManager for known pools.
  * Builds/updates the positions table so server.js can compute accurate TVL.
  */
 async function fetchMLEvents(chainKey, cfg, rot, fromBlock, toBlock) {
+  await runMLBackfills(chainKey, cfg, rot);
+
   const poolIds = db.prepare('SELECT poolId FROM pools WHERE chain = ?').all(chainKey).map(r => r.poolId);
   if (!poolIds.length) {
     setState(`last_ml_block_${chainKey}`, String(toBlock));

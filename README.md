@@ -198,7 +198,7 @@ server.js (Express)
     │     Calculates TVL via PoolManager extsload
     │     Calculates volume24h, fees7d, apr7d per pool
     │     Resolves token logos (CoinGecko → cached in token_logos.json)
-    │     Primes historical token prices (CoinGecko → token_prices.json)
+    │     Primes token prices: batched spot + hourly history (→ token_prices.json)
     │     Returns JSON consumed by frontend
     │
     └─ GET / → serves BVCC Hook Analytics.html
@@ -218,6 +218,13 @@ server.js (Express)
 | Config | [dotenv](https://github.com/motdotla/dotenv) |
 | Fonts | Inter + JetBrains Mono (Google Fonts) |
 | Logos & prices | CoinGecko API (free tier; set `COINGECKO_API_KEY` for the demo tier) |
+
+**Price refresh budget.** Every series is kept current with a single batched `/simple/price` call
+for all tokens (every 30 min), while `market_chart/range` only backfills the hourly history once a
+day per token. Refreshing per token per hour instead costs ~700-1000 calls a day, which drains the
+demo tier's 10k/month allowance mid-month — after which every series freezes, `priceAt()` starts
+returning null and LP fees quietly disappear from the charts while volume keeps working. Run
+`node diag-prices.js` if fee revenue ever looks empty.
 | i18n | Vanilla JS — `data-i18n` attributes + TRANSLATIONS object |
 
 ---
@@ -229,6 +236,7 @@ bvcc-hook-analytics/
 ├── BVCC Hook Analytics.html    ← main dashboard (single HTML file)
 ├── server.js                   ← Express server + /api/indexer + logo resolver
 ├── price-history.js            ← historical token prices (CoinGecko, hourly, cached)
+├── diag-prices.js              ← diagnostics: why a swap has no USD price (and so no fee)
 ├── .env.example                ← RPC config template (copy to .env)
 ├── package.json
 ├── nginx.conf                  ← VPS Nginx snippet

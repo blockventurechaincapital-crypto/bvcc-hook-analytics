@@ -113,6 +113,46 @@ const BLOCK_SEC = { arbitrum: 0.26, bsc: 3, base: 2, ethereum: 12 };
 const STABLES = new Set(['USDC', 'USDT', 'BUSD', 'DAI', 'FRAX', 'LUSD', 'FDUSD']);
 
 // Native wrapped tokens → CoinGecko IDs
+// v5 hooks per chain — used to rebuild each v5 pool's exact PoolKey for the operator guide.
+const V5_HOOKS = {
+  arbitrum: '0x429C97dD475767B1B35e7FE230226bB16bEDDDC7',
+  bsc:      '0x3978F690Ce071BD9E97df3AC46aE86BAeFb31dc7',
+  base:     '0xff468FF5CAa7c4dF6264B54A3BA9d444aaaf5dc7',
+  ethereum: '0xdCbB78943F2142E06232961275562bC142699Dc7',
+};
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+const DYNAMIC_FEE_FLAG = 0x800000;
+const poolKeyCache = {};
+/**
+ * The PoolKey an operator must pass to scheduleBaseFee/executeBaseFee/cancelBaseFee.
+ * The DB stores the WRAPPED token for a native currency and no tick spacing, so the key is
+ * rebuilt and proven: the candidate whose keccak256(abi.encode(key)) equals the poolId wins.
+ * v5 only accepts dynamic-fee pools, so fee is always the dynamic flag.
+ */
+function v5PoolKey(p) {
+  const id = `${p.chain}:${p.poolId.toLowerCase()}`;
+  if (id in poolKeyCache) return poolKeyCache[id];
+  const hook = V5_HOOKS[p.chain];
+  let found = null;
+  if (hook && p.token0_address && p.token1_address) {
+    const c1 = ethers.utils.getAddress(p.token1_address);
+    const c0s = [ZERO_ADDR, ethers.utils.getAddress(p.token0_address)];
+    outer:
+    for (const c0 of c0s) {
+      for (let ts = 1; ts <= 1000; ts++) {
+        const enc = ethers.utils.defaultAbiCoder.encode(
+          ['address', 'address', 'uint24', 'int24', 'address'], [c0, c1, DYNAMIC_FEE_FLAG, ts, hook]);
+        if (ethers.utils.keccak256(enc).toLowerCase() === p.poolId.toLowerCase()) {
+          found = { currency0: c0, currency1: c1, fee: DYNAMIC_FEE_FLAG, tickSpacing: ts, hooks: hook };
+          break outer;
+        }
+      }
+    }
+  }
+  poolKeyCache[id] = found;
+  return found;
+}
+
 const NATIVE_SYMBOLS = { WBNB: 'bnb', BNB: 'bnb', WETH: 'eth', ETH: 'eth', WMATIC: 'matic' };
 
 // Price cache (5 min TTL)
@@ -203,12 +243,22 @@ function swapUsdValue(swap, pool, prices) {
 function effectiveFeePips(s) {
   const cf = Number(s.chainFee);
   if (s.chainFee != null && Number.isFinite(cf)) return cf;
+  if (s.hook_version === 'v5' && s.lpFee != null) return Number(s.lpFee);
   return Number(s.finalFee || s.baseFee || 0);
+}
+
+/**
+ * Fee the hook asked the PoolManager to charge. v4.3 overrides with finalFee; v5 overrides with
+ * lpFee (the LPs keep 90 % of F, the hook fee is taken on top), so comparing v5's chainFee
+ * against finalFee would flag every v5 pool as static.
+ */
+function hookChargedFee(s) {
+  return s.hook_version === 'v5' && s.lpFee != null ? Number(s.lpFee) : Number(s.finalFee);
 }
 
 /** True when the chain charged something other than what the hook computed (static-fee pool). */
 function isStaticFeeSwap(s) {
-  return s.chainFee != null && Number(s.chainFee) !== Number(s.finalFee);
+  return s.chainFee != null && Number(s.chainFee) !== hookChargedFee(s);
 }
 
 /**
@@ -217,7 +267,12 @@ function isStaticFeeSwap(s) {
  */
 function bonusFeePips(s) {
   if (isStaticFeeSwap(s)) return 0;
-  return Math.max(0, Number(s.finalFee || 0) - Number(s.baseFee || 0));
+  const bonus = Math.max(0, Number(s.finalFee || 0) - Number(s.baseFee || 0));
+  // v5: the LPs keep lpFee/finalFee (90 %) of every part of F, the penalty included.
+  if (s.hook_version === 'v5' && s.lpFee != null && Number(s.finalFee) > 0) {
+    return Math.min(bonus, bonus * Number(s.lpFee) / Number(s.finalFee));
+  }
+  return bonus;
 }
 
 /**
@@ -464,6 +519,15 @@ async function buildPayload() {
     }));
 
     const rawPools = db.prepare('SELECT * FROM pools').all();
+    // v5 pool state (operator, launch fee, base fee, emergency) — absent until the v5 indexer ran.
+    const poolMeta = {};
+    const v5DefaultFee = chain => {
+      const r = db.prepare('SELECT value FROM indexer_state WHERE key = ?').get(`v5_default_base_fee_${chain}`);
+      return r ? Number(r.value) : 2500;
+    };
+    try {
+      for (const m of db.prepare('SELECT * FROM pool_meta').all()) poolMeta[m.chain + ':' + m.poolId.toLowerCase()] = m;
+    } catch { /* table not created yet */ }
     // Sort by real timestamp when available, otherwise estimate from block distance to tip.
     const nowSec = Math.round(Date.now() / 1000);
     function estimateTs(s) {
@@ -505,6 +569,28 @@ async function buildPayload() {
         lpBonus: strict == null ? null : strict * (bonusFeePips(s)     / 1_000_000),
       });
     }
+    // v5 swap classification. A launch swap is the only kind with no hook fee (hookFeePpm 0).
+    // Cooldown is inferred: the hook reports one penaltyApplied flag for both surcharges, so a
+    // penalised swap counts as cooldown when there was no reversal or F exceeds the reversal
+    // surcharge by at least the 2.5 % cooldown surcharge (at the default base fee the rule fee
+    // alone never reaches 2.5 %).
+    const V5_COOLDOWN_PIPS = 25000;
+    const v5Kind = s => {
+      if (s.hook_version !== 'v5') return null;
+      const rev = Number(s.reversalFee || 0);
+      return {
+        launch:   s.hookFeePpm != null && Number(s.hookFeePpm) === 0,
+        reversal: rev > 0,
+        cooldown: !!s.penaltyApplied && (rev === 0 || Number(s.finalFee) - rev >= V5_COOLDOWN_PIPS),
+      };
+    };
+    // Hook fee in USD, estimated from the input side (exact-input swaps pay it in the output
+    // token, worth about the same).
+    const hookFeeUsd = s => {
+      if (s.hook_version !== 'v5' || !s.hookFeePpm) return s.hook_version === 'v5' ? 0 : null;
+      const u = usdBySwap.get(s.id)?.strict ?? usdBySwap.get(s.id)?.best ?? null;
+      return u == null ? null : u * Number(s.hookFeePpm) / 1_000_000;
+    };
     const usdIn   = s => usdBySwap.get(s.id)?.strict  ?? null;
     const usdBest = s => usdBySwap.get(s.id)?.best    ?? null;
     const lpFee   = s => usdBySwap.get(s.id)?.lpFee   ?? null;
@@ -540,8 +626,17 @@ async function buildPayload() {
       // TVL — prefer actual positions (accurate) over virtual reserves fallback
       const onChain   = await fetchPoolState(p.chain, p.poolId);
       const positions = db.prepare('SELECT * FROM positions WHERE chain=? AND poolId=?').all(p.chain, p.poolId);
+      // v5 pools never use the virtual-reserves fallback: it counts concentrated liquidity as
+      // if it spanned every price (a $9.66 ETH/USDC position showed $84). Their positions are
+      // always backfilled from creation, so until that runs the TVL is simply unknown.
+      // Pools rebuilt by reindex-ml-missing.cjs that ended with no positions were fully withdrawn.
+      const mlRebuilt = !!db.prepare('SELECT 1 FROM indexer_state WHERE key = ?')
+        .get(`ml_rebuilt_${p.chain}_${p.poolId.toLowerCase()}`);
       const tvl = (positions.length > 0 && onChain)
         ? computePoolTVLFromPositions(p, positions, onChain.sqrtPriceX96, prices)
+        : (mlRebuilt && positions.length === 0)
+          ? { amount0: 0, amount1: 0, sym0: p.token0_symbol, sym1: p.token1_symbol, tvlUsd: 0 }
+        : p.hook_version === 'v5' ? null
         : computePoolTVL(p, onChain ? {
             liquidity: onChain.liquidity,
             price: sqrtPriceX96ToPrice(onChain.sqrtPriceX96, p.token0_decimals || 18, p.token1_decimals || 18),
@@ -565,11 +660,12 @@ async function buildPayload() {
       // Real case: BVCC ETH/USDC pool 0x83fdf8b0... (static 500) vs 0x3237341f... (dynamic).
       const latestWithChainFee = ps.find(s => s.chainFee != null);
       const feeMode = !latestWithChainFee ? 'unknown'
-        : (Number(latestWithChainFee.chainFee) === Number(latestWithChainFee.finalFee) ? 'dynamic' : 'static');
+        : (isStaticFeeSwap(latestWithChainFee) ? 'static' : 'dynamic');
 
       return {
         id: p.poolId,
         chain: p.chain,
+        hookVersion: p.hook_version || 'v4.3',
         swapsTotal: ps.length,
         botSwaps: ps.filter(s => s.penaltyApplied).length,
         symbol0: p.token0_symbol,
@@ -578,7 +674,9 @@ async function buildPayload() {
         currency1: p.token1_address,
         decimals0: p.token0_decimals,
         decimals1: p.token1_decimals,
-        fee: ps.length ? ps[0].baseFee : null,
+        fee: p.hook_version === 'v5'
+          ? (poolMeta[p.chain + ':' + p.poolId.toLowerCase()]?.base_fee ?? v5DefaultFee(p.chain))
+          : (ps.length ? ps[0].baseFee : null),
         feeMode,
         chainFee: latestWithChainFee ? latestWithChainFee.chainFee : null,
         blockNumber: p.discovered_at,
@@ -586,7 +684,34 @@ async function buildPayload() {
         volume24hSwaps: swaps24h.length,
         fees7d,
         apr7d,
+        v5: p.hook_version === 'v5' ? (() => {
+          const m = poolMeta[p.chain + ':' + p.poolId.toLowerCase()] || {};
+          const kinds = ps.map(v5Kind);
+          let hookFees = null;
+          for (const s of ps) { const f = hookFeeUsd(s); if (f != null) hookFees = (hookFees || 0) + f; }
+          return {
+            poolKey:         v5PoolKey(p),
+            operator:        m.operator || null,
+            pendingOperator: m.pending_operator || null,
+            createdTs:       m.created_ts || null,
+            launchEndsAt:    m.launch_ends_at || null,
+            // Current base fee: the pool's last BaseFeeSet, else the hook's default for every
+            // pool without its own (0.25 % unless the admin changed it with DefaultBaseFeeSet).
+            baseFee:         m.base_fee ?? v5DefaultFee(p.chain),
+            pendingBaseFee:  m.pending_base_fee ?? null,
+            pendingEffective: m.pending_effective ?? null,
+            pendingByAdmin:  m.pending_by_admin == null ? null : !!m.pending_by_admin,
+            emergency:       !!m.emergency,
+            hookFeesUsd:     hookFees,
+            reversalSwaps:   kinds.filter(k => k?.reversal).length,
+            cooldownSwaps:   kinds.filter(k => k?.cooldown).length,
+            launchSwaps:     kinds.filter(k => k?.launch).length,
+          };
+        })() : null,
         tvlUsd:   tvl?.tvlUsd   ?? null,
+        // true when TVL comes from the virtual-reserves fallback (no LP positions indexed):
+        // an estimate that over-counts concentrated liquidity.
+        tvlEstimated: tvl?.tvlUsd != null && !(positions.length > 0 && onChain) && !mlRebuilt,
         tvlToken0: tvl ? `${tvl.amount0.toPrecision(4)} ${tvl.sym0}` : null,
         tvlToken1: tvl ? `${tvl.amount1.toPrecision(4)} ${tvl.sym1}` : null,
         logoUri0,
@@ -604,12 +729,19 @@ async function buildPayload() {
       return {
         poolId:         s.poolId,
         chain:          s.chain,
+        hookVersion:    s.hook_version || 'v4.3',
         blockNumber:    s.block,
         timestamp:      estimateTs(s),
         txHash:         s.txHash,
         baseFee:        s.baseFee,
         finalFee:       s.finalFee,
         chainFee:       s.chainFee ?? null,
+        lpFee:          s.lpFee ?? null,       // v5 only
+        hookFeePpm:     s.hookFeePpm ?? null,  // v5 only
+        reversalFee:    s.reversalFee ?? null, // v5 only
+        reversalTicks:  s.reversalTicks ?? null,
+        v5:             v5Kind(s),             // { launch, reversal, cooldown } on v5 swaps
+        hookFeeUsd:     hookFeeUsd(s),
         gasLevel:       s.gasLevel,
         penaltyApplied: !!s.penaltyApplied,
         strategy:       s.strategy,
@@ -630,8 +762,11 @@ async function buildPayload() {
 
     const totalBots = swaps.filter(s => s.penaltyApplied).length;
     const hookEventCounts = {};
+    const hookEventCountsByVersion = {};
     for (const s of swaps) {
       hookEventCounts[s.chain] = (hookEventCounts[s.chain] || 0) + 1;
+      const byV = (hookEventCountsByVersion[s.chain] ||= {});
+      byV[s.hookVersion] = (byV[s.hookVersion] || 0) + 1;
     }
 
     const totalVolume24h = pools.reduce((a, p) => a + (p.volume24h || 0), 0);
@@ -640,6 +775,7 @@ async function buildPayload() {
       pools,
       swaps,
       hookEventCounts,
+      hookEventCountsByVersion,
       nativePrices: { arbitrum: prices.eth, base: prices.eth, ethereum: prices.eth, bsc: prices.bnb },
       timestamp:  Date.now(),
       isLiveData: true,

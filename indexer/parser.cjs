@@ -20,6 +20,16 @@ const FEE_CALCULATED_ABI = [
   'event FeeCalculated(bytes32 indexed poolId, address indexed user, uint24 baseFee, uint24 finalFee, uint256 gasPrice, string gasLevel, bool penaltyApplied, string strategy)'
 ];
 
+// v5 adds lpFee (what the LPs keep, = the fee the PoolManager charges) and hookFeePpm.
+const FEE_CALCULATED_V5_ABI = [
+  'event FeeCalculated(bytes32 indexed poolId, address indexed user, uint24 baseFee, uint24 finalFee, uint24 lpFee, uint256 hookFeePpm, uint256 gasPrice, string gasLevel, bool penaltyApplied, string strategy)'
+];
+
+// v5: emitted in beforeSwap, just before FeeCalculated, when the swap undoes a recent move.
+const REVERSAL_ABI = [
+  'event ReversalPenaltyApplied(bytes32 indexed poolId, address indexed user, uint256 displacementTicks, uint24 penaltyFee)'
+];
+
 const SWAP_ABI = [
   'event Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)'
 ];
@@ -31,10 +41,14 @@ const INITIALIZE_ABI = [
 ];
 
 const FEE_IFACE = new ethers.utils.Interface(FEE_CALCULATED_ABI);
+const FEE_V5_IFACE = new ethers.utils.Interface(FEE_CALCULATED_V5_ABI);
+const REVERSAL_IFACE = new ethers.utils.Interface(REVERSAL_ABI);
+const REVERSAL_TOPIC = REVERSAL_IFACE.getEventTopic('ReversalPenaltyApplied');
 const SWAP_IFACE = new ethers.utils.Interface(SWAP_ABI);
 const INIT_IFACE = new ethers.utils.Interface(INITIALIZE_ABI);
 
 const FEE_TOPIC = FEE_IFACE.getEventTopic('FeeCalculated');
+const FEE_TOPIC_V5 = FEE_V5_IFACE.getEventTopic('FeeCalculated');
 const SWAP_TOPIC = SWAP_IFACE.getEventTopic('Swap');
 const INITIALIZE_TOPIC = INIT_IFACE.getEventTopic('Initialize');
 
@@ -269,22 +283,36 @@ function parseReceipt(receipt, hookAddress, poolManager, feeLog = null) {
   const pmLower = poolManager.toLowerCase();
   let feeData = null;
   const swapCandidates = [];
+  const reversals = [];      // v5 ReversalPenaltyApplied logs of this hook
+  const feeLogIdx = [];      // logIndex of every FeeCalculated of this hook (both versions)
 
   // Parse the specific FeeCalculated event we were called for.
   // Matching by logIndex is reliable — each log in a receipt has a unique index.
   const targetLogIndex = feeLog?.logIndex ?? null;
 
   for (const log of receipt.logs) {
-    if (log.address.toLowerCase() === hookLower && log.topics[0] === FEE_TOPIC) {
+    const isV5 = log.topics[0] === FEE_TOPIC_V5;
+    if (log.address.toLowerCase() === hookLower && log.topics[0] === REVERSAL_TOPIC) {
+      try {
+        const r = REVERSAL_IFACE.parseLog(log);
+        reversals.push({ logIndex: log.logIndex, poolId: r.args.poolId.toLowerCase(),
+          ticks: Number(r.args.displacementTicks), fee: Number(r.args.penaltyFee) });
+      } catch (e) { console.error('[parser] Failed to parse ReversalPenaltyApplied:', e.message); }
+    }
+    if (log.address.toLowerCase() === hookLower && (log.topics[0] === FEE_TOPIC || isV5)) {
+      feeLogIdx.push(log.logIndex);
       // If we have a specific log, only parse that one; skip all others.
       if (targetLogIndex !== null && log.logIndex !== targetLogIndex) continue;
       try {
-        const parsed = FEE_IFACE.parseLog(log);
+        const parsed = (isV5 ? FEE_V5_IFACE : FEE_IFACE).parseLog(log);
         feeData = {
           poolId: parsed.args.poolId,
           user: parsed.args.user,
           baseFee: parsed.args.baseFee,
           finalFee: parsed.args.finalFee,
+          // v5 only: the LP fee actually charged and the hook fee on top (ppm). null on v4.3.
+          lpFee: isV5 ? parsed.args.lpFee : null,
+          hookFeePpm: isV5 ? Number(parsed.args.hookFeePpm) : null,
           gasPrice: parsed.args.gasPrice.toString(),
           gasLevel: parsed.args.gasLevel,
           penaltyApplied: parsed.args.penaltyApplied,
@@ -340,6 +368,19 @@ function parseReceipt(receipt, hookAddress, poolManager, feeLog = null) {
     }
   }
 
+  // v5: the reversal penalty of THIS swap is the ReversalPenaltyApplied of the same pool
+  // emitted after the previous FeeCalculated and before this one (both come from beforeSwap).
+  if (feeData && feeData.lpFee != null) {
+    feeData.reversalFee = 0;
+    feeData.reversalTicks = null;
+    const target = targetLogIndex ?? Math.max(...feeLogIdx);
+    const prev = Math.max(-1, ...feeLogIdx.filter(i => i < target));
+    const rev = reversals
+      .filter(r => r.poolId === feeData.poolId.toLowerCase() && r.logIndex < target && r.logIndex > prev)
+      .sort((a, b) => b.logIndex - a.logIndex)[0];
+    if (rev) { feeData.reversalFee = rev.fee; feeData.reversalTicks = rev.ticks; }
+  }
+
   return { feeData, swapData };
 }
 
@@ -380,6 +421,7 @@ function resolveSwapDirection(swapData, token0, token1) {
 
 module.exports = {
   FEE_TOPIC,
+  FEE_TOPIC_V5,
   SWAP_TOPIC,
   INITIALIZE_TOPIC,
   parseReceipt,

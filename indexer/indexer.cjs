@@ -3,8 +3,8 @@
 
 require('dotenv').config({ path: require('path').join(__dirname, '../.env') });
 const { ethers } = require('ethers');
-const { db, getState, setState, poolExists, insertPool, insertSwap, applyLiquidityDelta } = require('./db.cjs');
-const { FEE_TOPIC, parseReceipt, discoverTokens, sqrtToPrice, resolveSwapDirection } = require('./parser.cjs');
+const { db, getState, setState, poolExists, insertPool, insertSwap, applyLiquidityDelta, upsertPoolMeta } = require('./db.cjs');
+const { FEE_TOPIC, FEE_TOPIC_V5, parseReceipt, discoverTokens, discoverTokensFromInitialize, sqrtToPrice, resolveSwapDirection } = require('./parser.cjs');
 
 const splitRpcs = (env, defaults) => env ? env.split(',').map(s => s.trim()).filter(Boolean) : defaults;
 
@@ -21,6 +21,13 @@ const CHAINS = {
     hook:        '0x2097d7329389264a1542Ad50802bB0DE84a650c4',
     poolManager: '0x360e68faccca8ca495c1b759fd9eee466db9fb32',
     deployBlock: 414666196,
+    // Every BVCC hook on this chain. `stateKey` keeps v4.3 on its original progress key so an
+    // existing database carries on where it was; v5 starts from its own deploy block.
+    // v5 goes first: its range is short, so a long v4.3 catch-up never delays it.
+    hooks: [
+      { version: 'v5',   address: '0x429C97dD475767B1B35e7FE230226bB16bEDDDC7', deployBlock: 527854645, stateKey: 'last_block_arbitrum_v5' },
+      { version: 'v4.3', address: '0x2097d7329389264a1542Ad50802bB0DE84a650c4', deployBlock: 414666196, stateKey: 'last_block_arbitrum' },
+    ],
     chunkSize:   2000,
     chunkDelay:  200,
   },
@@ -35,6 +42,13 @@ const CHAINS = {
     hook:        '0x8a36d8408F5285c3F81509947bc187b3c0eFD0C4',
     poolManager: '0x28e2ea090877bf75740558f6bfb36a5ffee9e9df',
     deployBlock: 72781693,
+    // Every BVCC hook on this chain. `stateKey` keeps v4.3 on its original progress key so an
+    // existing database carries on where it was; v5 starts from its own deploy block.
+    // v5 goes first: its range is short, so a long v4.3 catch-up never delays it.
+    hooks: [
+      { version: 'v5',   address: '0x3978F690Ce071BD9E97df3AC46aE86BAeFb31dc7', deployBlock: 135937494, stateKey: 'last_block_bsc_v5' },
+      { version: 'v4.3', address: '0x8a36d8408F5285c3F81509947bc187b3c0eFD0C4', deployBlock: 72781693, stateKey: 'last_block_bsc' },
+    ],
     chunkSize:   2000,
     chunkDelay:  200,
   },
@@ -49,6 +63,13 @@ const CHAINS = {
     hook:        '0x2c56c1302B6224B2bB1906c46F554622e12F10C4',
     poolManager: '0x498581ff718922c3f8e6a244956af099b2652b2b',
     deployBlock: 39977919,
+    // Every BVCC hook on this chain. `stateKey` keeps v4.3 on its original progress key so an
+    // existing database carries on where it was; v5 starts from its own deploy block.
+    // v5 goes first: its range is short, so a long v4.3 catch-up never delays it.
+    hooks: [
+      { version: 'v5',   address: '0xff468FF5CAa7c4dF6264B54A3BA9d444aaaf5dc7', deployBlock: 62735850, stateKey: 'last_block_base_v5' },
+      { version: 'v4.3', address: '0x2c56c1302B6224B2bB1906c46F554622e12F10C4', deployBlock: 39977919, stateKey: 'last_block_base' },
+    ],
     chunkSize:   2000,
     chunkDelay:  200,
   },
@@ -63,6 +84,13 @@ const CHAINS = {
     hook:        '0xF9CED7D0F5292aF02385410Eda5B7570b10b50c4',
     poolManager: '0x000000000004444c5dc75cb358380d2e3de08a90',
     deployBlock: 24096297,
+    // Every BVCC hook on this chain. `stateKey` keeps v4.3 on its original progress key so an
+    // existing database carries on where it was; v5 starts from its own deploy block.
+    // v5 goes first: its range is short, so a long v4.3 catch-up never delays it.
+    hooks: [
+      { version: 'v5',   address: '0xdCbB78943F2142E06232961275562bC142699Dc7', deployBlock: 26502792, stateKey: 'last_block_ethereum_v5' },
+      { version: 'v4.3', address: '0xF9CED7D0F5292aF02385410Eda5B7570b10b50c4', deployBlock: 24096297, stateKey: 'last_block_ethereum' },
+    ],
     chunkSize:   500,
     chunkDelay:  300,
   },
@@ -148,14 +176,16 @@ function createRpcRotator(chainKey, startUrl) {
 }
 
 /**
- * Fetch FeeCalculated logs in chunked ranges for one chain.
+ * Fetch FeeCalculated logs in chunked ranges for one hook of one chain.
+ * `hook` is one entry of cfg.hooks: { version, address, deployBlock, stateKey }.
  * Returns { events, stalled } — `stalled` means a chunk exhausted every RPC, so
  * the range was NOT fully scanned and progress stopped short of `toBlock`.
  */
-async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
+async function fetchFeeEvents(chainKey, cfg, hook, rot, fromBlock, toBlock) {
   const events = [];
   const { chunkSize, chunkDelay } = cfg;
-  const stateKey = `last_block_${chainKey}`;
+  const stateKey = hook.stateKey;
+  const feeTopic = hook.version === 'v5' ? FEE_TOPIC_V5 : FEE_TOPIC;
   let stalled = false;
   // Cache block timestamps within this call to avoid redundant getBlock() calls
   const blockTsCache = new Map();
@@ -173,20 +203,20 @@ async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
     const to = Math.min(from + chunkSize - 1, toBlock);
     try {
       const logs = await rot.getLogs({
-        address: cfg.hook,
-        topics:  [FEE_TOPIC],
+        address: hook.address,
+        topics:  [feeTopic],
         fromBlock: from,
         toBlock:   to,
       }, `getLogs chunk ${from}-${to}`);
 
       if (logs.length > 0) {
-        console.log(`  [${chainKey}] chunk ${from}-${to}: ${logs.length} events`);
+        console.log(`  [${chainKey} ${hook.version}] chunk ${from}-${to}: ${logs.length} events`);
         for (const log of logs) {
           try {
             const receipt = await rot.provider.getTransactionReceipt(log.transactionHash);
             if (!receipt) continue;
 
-            const { feeData, swapData } = parseReceipt(receipt, cfg.hook, cfg.poolManager, log);
+            const { feeData, swapData } = parseReceipt(receipt, hook.address, cfg.poolManager, log);
             if (!feeData) continue;
 
             // Discover pool tokens if not yet known
@@ -194,9 +224,9 @@ async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
               // Pass the poolId + block range so the parser can read the pool's
               // Initialize event (authoritative) before falling back to guessing
               // the pair from the receipt's Transfers, which multi-hop txs poison.
-              const tokens = await discoverTokens(rot.provider, receipt, cfg.hook, cfg.poolManager, chainKey, {
+              const tokens = await discoverTokens(rot.provider, receipt, hook.address, cfg.poolManager, chainKey, {
                 poolId:    feeData.poolId,
-                fromBlock: cfg.deployBlock,
+                fromBlock: hook.deployBlock,
                 toBlock:   log.blockNumber,
               });
               if (tokens) {
@@ -210,8 +240,9 @@ async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
                   token1_symbol:    tokens.token1.symbol,
                   token1_decimals:  tokens.token1.decimals,
                   discovered_at:    log.blockNumber,
+                  hook_version:     hook.version,
                 });
-                console.log(`  [${chainKey}] new pool: ${tokens.token0.symbol}/${tokens.token1.symbol} poolId=${feeData.poolId.slice(0, 14)}...`);
+                console.log(`  [${chainKey} ${hook.version}] new pool: ${tokens.token0.symbol}/${tokens.token1.symbol} poolId=${feeData.poolId.slice(0, 14)}...`);
                 queueMLBackfill(chainKey, cfg, feeData.poolId, tokens.initBlock ?? null, log.blockNumber);
               }
             }
@@ -252,6 +283,11 @@ async function fetchFeeEvents(chainKey, cfg, rot, fromBlock, toBlock) {
               gasLevel:       feeData.gasLevel,
               penaltyApplied: feeData.penaltyApplied ? 1 : 0,
               strategy:       feeData.strategy,
+              hook_version:   hook.version,
+              lpFee:          feeData.lpFee,
+              hookFeePpm:     feeData.hookFeePpm,
+              reversalFee:    feeData.reversalFee ?? null,
+              reversalTicks:  feeData.reversalTicks ?? null,
             });
 
             events.push(feeData);
@@ -396,13 +432,103 @@ async function fetchMLEvents(chainKey, cfg, rot, fromBlock, toBlock) {
   }
 }
 
+// ─── v5 pool state ──────────────────────────────────────────────────────────
+// The v5 hook (and its delegatecalled libraries, whose events carry the hook's address) emits
+// everything needed to describe a pool without reading storage: when it was created, who its
+// operator is, when the anti-sniper launch fee ends, its base fee and any scheduled change, and
+// emergency mode. Scanning these also lists a new pool BEFORE its first swap.
+const V5_META_IFACE = new ethers.utils.Interface([
+  'event PoolDynamicConfigInitialized(bytes32 indexed poolId)',
+  'event OperatorSet(bytes32 indexed poolId, address operator)',
+  'event OperatorTransferStarted(bytes32 indexed poolId, address from, address to)',
+  'event LaunchStarted(bytes32 indexed poolId, uint256 endsAt)',
+  'event BaseFeeScheduled(bytes32 indexed poolId, uint24 fee, uint256 effectiveAt, bool byAdmin)',
+  'event BaseFeeSet(bytes32 indexed poolId, uint24 fee)',
+  'event BaseFeeCancelled(bytes32 indexed poolId)',
+  'event EmergencyModeActivated(bytes32 indexed poolId)',
+  'event EmergencyModeDeactivated(bytes32 indexed poolId)',
+]);
+// DefaultBaseFeeSet has no poolId: it changes the base fee of every pool without its own.
+const V5_DEFAULT_FEE_IFACE = new ethers.utils.Interface(['event DefaultBaseFeeSet(uint24 fee)']);
+const V5_DEFAULT_FEE_TOPIC = V5_DEFAULT_FEE_IFACE.getEventTopic('DefaultBaseFeeSet');
+const V5_META_TOPICS = [...Object.values(V5_META_IFACE.events).map(e => V5_META_IFACE.getEventTopic(e)), V5_DEFAULT_FEE_TOPIC];
+
+async function fetchV5MetaEvents(chainKey, cfg, hook, rot, fromBlock, toBlock) {
+  const stateKey = `last_meta_block_${chainKey}_v5`;
+  const blockTs = new Map();
+  const tsOf = async (bn) => {
+    if (!blockTs.has(bn)) blockTs.set(bn, (await rot.provider.getBlock(bn).catch(() => null))?.timestamp ?? null);
+    return blockTs.get(bn);
+  };
+  for (let from = fromBlock; from <= toBlock; from += cfg.chunkSize) {
+    const to = Math.min(from + cfg.chunkSize - 1, toBlock);
+    try {
+      const logs = await rot.getLogs({ address: hook.address, topics: [V5_META_TOPICS], fromBlock: from, toBlock: to },
+                                     `v5 meta ${from}-${to}`);
+      logs.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+      for (const log of logs) {
+        if (log.topics[0] === V5_DEFAULT_FEE_TOPIC) {
+          setState(`v5_default_base_fee_${chainKey}`, String(V5_DEFAULT_FEE_IFACE.parseLog(log).args.fee));
+          continue;
+        }
+        let ev;
+        try { ev = V5_META_IFACE.parseLog(log); } catch { continue; }
+        const poolId = ev.args.poolId.toLowerCase();
+        switch (ev.name) {
+          case 'PoolDynamicConfigInitialized': {
+            upsertPoolMeta(chainKey, poolId, { created_block: log.blockNumber, created_ts: await tsOf(log.blockNumber) });
+            if (!poolExists(chainKey, poolId)) {
+              const tokens = await discoverTokensFromInitialize(rot.provider, {
+                poolId, poolManager: cfg.poolManager, chainKey, fromBlock: log.blockNumber, toBlock: log.blockNumber,
+              });
+              if (tokens) {
+                insertPool({
+                  chain: chainKey, poolId,
+                  token0_address: tokens.token0.address, token0_symbol: tokens.token0.symbol, token0_decimals: tokens.token0.decimals,
+                  token1_address: tokens.token1.address, token1_symbol: tokens.token1.symbol, token1_decimals: tokens.token1.decimals,
+                  discovered_at: log.blockNumber, hook_version: 'v5',
+                });
+                console.log(`  [${chainKey} v5] new pool (no swaps yet): ${tokens.token0.symbol}/${tokens.token1.symbol} poolId=${poolId.slice(0, 14)}...`);
+                queueMLBackfill(chainKey, cfg, poolId, log.blockNumber, log.blockNumber);
+              }
+            }
+            break;
+          }
+          case 'OperatorSet':
+            upsertPoolMeta(chainKey, poolId, { operator: ev.args.operator.toLowerCase(), pending_operator: null }); break;
+          case 'OperatorTransferStarted':
+            upsertPoolMeta(chainKey, poolId, { pending_operator: ev.args.to.toLowerCase() }); break;
+          case 'LaunchStarted':
+            upsertPoolMeta(chainKey, poolId, { launch_ends_at: Number(ev.args.endsAt) }); break;
+          case 'BaseFeeScheduled':
+            upsertPoolMeta(chainKey, poolId, { pending_base_fee: ev.args.fee, pending_effective: Number(ev.args.effectiveAt),
+                                               pending_by_admin: ev.args.byAdmin ? 1 : 0 }); break;
+          case 'BaseFeeSet':
+            upsertPoolMeta(chainKey, poolId, { base_fee: ev.args.fee, pending_base_fee: null, pending_effective: null, pending_by_admin: null }); break;
+          case 'BaseFeeCancelled':
+            upsertPoolMeta(chainKey, poolId, { pending_base_fee: null, pending_effective: null, pending_by_admin: null }); break;
+          case 'EmergencyModeActivated':
+            upsertPoolMeta(chainKey, poolId, { emergency: 1 }); break;
+          case 'EmergencyModeDeactivated':
+            upsertPoolMeta(chainKey, poolId, { emergency: 0 }); break;
+        }
+      }
+      setState(stateKey, String(to));
+    } catch (e) {
+      console.error(`  [${chainKey} v5] meta chunk ${from}-${to} abandoned: ${e.message.slice(0, 120)}`);
+      return;
+    }
+    await sleep(cfg.chunkDelay);
+  }
+}
+
 /**
  * Main polling loop for one chain. Runs forever.
  * On each cycle, resolves a working RPC — falls back through the list automatically.
  */
 async function runChain(chainKey) {
   const cfg = CHAINS[chainKey];
-  console.log(`[${chainKey}] Starting — hook ${cfg.hook}`);
+  console.log(`[${chainKey}] Starting — hooks ${cfg.hooks.map(h => `${h.version} ${h.address}`).join(', ')}`);
 
   while (true) {
     try {
@@ -418,41 +544,48 @@ async function runChain(chainKey) {
       const rot = createRpcRotator(chainKey, rpcUrl);
 
       const currentBlock = await provider.getBlockNumber();
-      const stateKey = `last_block_${chainKey}`;
-      const lastBlock = parseInt(getState(stateKey) || String(cfg.deployBlock - 1));
-      const fromBlock = lastBlock + 1;
 
-      if (fromBlock > currentBlock) {
-        await sleep(POLL_INTERVAL_MS);
-        continue;
+      // v5 pool state first, so a pool created before its first swap is already listed.
+      for (const hook of cfg.hooks.filter(h => h.version === 'v5')) {
+        const metaFrom = parseInt(getState(`last_meta_block_${chainKey}_v5`) || String(hook.deployBlock - 1)) + 1;
+        if (metaFrom <= currentBlock) await fetchV5MetaEvents(chainKey, cfg, hook, rot, metaFrom, currentBlock);
       }
 
-      const isBackfill = (currentBlock - fromBlock) > cfg.chunkSize;
-      if (isBackfill) {
-        console.log(`[${chainKey}] BACKFILL: ${fromBlock.toLocaleString()} → ${currentBlock.toLocaleString()} (${(currentBlock - fromBlock).toLocaleString()} blocks) via ${rpcUrl}`);
-      } else {
-        console.log(`[${chainKey}] Scanning ${fromBlock.toLocaleString()} → ${currentBlock.toLocaleString()} via ${rpcUrl}`);
+      // One FeeCalculated scan per hook (v4.3 and v5), each with its own progress key.
+      for (const hook of cfg.hooks) {
+        const stateKey = hook.stateKey;
+        const lastBlock = parseInt(getState(stateKey) || String(hook.deployBlock - 1));
+        const fromBlock = lastBlock + 1;
+        if (fromBlock > currentBlock) continue;
+
+        const tag = `${chainKey} ${hook.version}`;
+        const isBackfill = (currentBlock - fromBlock) > cfg.chunkSize;
+        if (isBackfill) {
+          console.log(`[${tag}] BACKFILL: ${fromBlock.toLocaleString()} → ${currentBlock.toLocaleString()} (${(currentBlock - fromBlock).toLocaleString()} blocks) via ${rpcUrl}`);
+        } else {
+          console.log(`[${tag}] Scanning ${fromBlock.toLocaleString()} → ${currentBlock.toLocaleString()} via ${rpcUrl}`);
+        }
+
+        const { events, stalled } = await fetchFeeEvents(chainKey, cfg, hook, rot, fromBlock, currentBlock);
+
+        // Never report a range as covered when it was not: a stalled scan stops at
+        // the last saved block, so announcing "complete — 0 events" here is how a
+        // total RPC failure used to pass for an idle chain.
+        const reached = parseInt(getState(stateKey) || String(fromBlock - 1));
+        if (stalled) {
+          console.error(`[${tag}] STALLED at block ${reached.toLocaleString()} of ${currentBlock.toLocaleString()} — ${(currentBlock - reached).toLocaleString()} blocks still pending, ${events.length} events this cycle`);
+        } else if (isBackfill) {
+          console.log(`[${tag}] Backfill complete up to block ${currentBlock.toLocaleString()} — ${events.length} events`);
+        } else if (events.length === 0) {
+          console.log(`[${tag}] No events in range.`);
+        }
       }
 
-      const { events, stalled } = await fetchFeeEvents(chainKey, cfg, rot, fromBlock, currentBlock);
-
-      // Scan ModifyLiquidity events for accurate TVL (separate progress tracker)
+      // Scan ModifyLiquidity events for accurate TVL (separate progress tracker, all pools)
       const mlLastBlock = parseInt(getState(`last_ml_block_${chainKey}`) || String(cfg.deployBlock - 1));
       const mlFromBlock  = mlLastBlock + 1;
       if (mlFromBlock <= currentBlock) {
         await fetchMLEvents(chainKey, cfg, rot, mlFromBlock, currentBlock);
-      }
-
-      // Never report a range as covered when it was not: a stalled scan stops at
-      // the last saved block, so announcing "complete — 0 events" here is how a
-      // total RPC failure used to pass for an idle chain.
-      const reached = parseInt(getState(stateKey) || String(fromBlock - 1));
-      if (stalled) {
-        console.error(`[${chainKey}] STALLED at block ${reached.toLocaleString()} of ${currentBlock.toLocaleString()} — ${(currentBlock - reached).toLocaleString()} blocks still pending, ${events.length} events this cycle`);
-      } else if (isBackfill) {
-        console.log(`[${chainKey}] Backfill complete up to block ${currentBlock.toLocaleString()} — ${events.length} events`);
-      } else if (events.length === 0) {
-        console.log(`[${chainKey}] No events in range.`);
       }
 
     } catch (e) {

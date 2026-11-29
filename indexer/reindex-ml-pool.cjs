@@ -1,5 +1,5 @@
 // reindex-ml-pool.cjs — Re-fetches all ModifyLiquidity events for a single pool.
-// Usage: node reindex-ml-pool.cjs <chain> <poolId>
+// Usage: [CHUNK_SIZE=<blocks>] node reindex-ml-pool.cjs <chain> <poolId> [fromBlock]
 // Example: node reindex-ml-pool.cjs bsc 0x085182518e82062e732fcb912becdf7140b42f8da31c7afd850db3c6d4309c8a
 'use strict';
 
@@ -48,6 +48,9 @@ const CHAIN_CONFIGS = {
 };
 
 const cfg = CHAIN_CONFIGS[chainKey];
+// CHUNK_SIZE=<blocks> overrides the default for RPCs that accept wide getLogs ranges
+// (e.g. CHUNK_SIZE=5000000 with https://arb1.arbitrum.io/rpc): the defaults take hours on old pools.
+if (cfg && process.env.CHUNK_SIZE) cfg.chunkSize = parseInt(process.env.CHUNK_SIZE, 10);
 if (!cfg) {
   console.error(`Unknown chain: ${chainKey}. Valid: ${Object.keys(CHAIN_CONFIGS).join(', ')}`);
   process.exit(1);

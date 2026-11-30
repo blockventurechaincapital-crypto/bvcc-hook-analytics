@@ -8,6 +8,9 @@ indexer/bvcc_indexer.db-shm
 indexer/bvcc_indexer.db-wal
 indexer/bvcc_indexer.db.bak-*
 
+# Writable caches (token logos + price history)
+cache/
+
 # Token logo cache (auto-regenerated on startup)
 token_logos.json
 

@@ -25,7 +25,11 @@
 const fs = require('fs');
 const path = require('path');
 
-const PRICES_FILE = path.join(__dirname, 'token_prices.json');
+// Writable caches live in their own folder (CACHE_DIR, default ./cache) so the server's user
+// only needs write access there, never to the folder that holds the code.
+const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, 'cache');
+const PRICES_FILE = path.join(CACHE_DIR, 'token_prices.json');
+const LEGACY_PRICES_FILE = path.join(__dirname, 'token_prices.json'); // read-only fallback
 
 // chain → CoinGecko asset platform id
 const CG_PLATFORM = {
@@ -67,6 +71,7 @@ const callGapMs = () => (process.env.COINGECKO_API_KEY ? 2000 : 6000);
 function loadCache() {
   try {
     if (fs.existsSync(PRICES_FILE)) return JSON.parse(fs.readFileSync(PRICES_FILE, 'utf8'));
+    if (fs.existsSync(LEGACY_PRICES_FILE)) return JSON.parse(fs.readFileSync(LEGACY_PRICES_FILE, 'utf8'));
   } catch (e) {
     console.warn('[prices] cache unreadable, starting empty:', e.message);
   }
@@ -107,6 +112,7 @@ function savePriceCache() {
       if (!entry.points || !entry.points.length || entry.points[0][0] >= floorMs) continue;
       entry.points = entry.points.filter(p => p[0] >= floorMs);
     }
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
     fs.writeFileSync(PRICES_FILE + '.tmp', JSON.stringify(cache));
     fs.renameSync(PRICES_FILE + '.tmp', PRICES_FILE);
     dirty = false;
@@ -457,4 +463,4 @@ async function primePrices(tokens, fromTs) {
   return { calls: calls + spotCalls, complete: !budgetSpent };
 }
 
-module.exports = { CG_PLATFORM, priceAt, primePrices, savePriceCache, PRICES_FILE };
+module.exports = { CG_PLATFORM, priceAt, primePrices, savePriceCache, PRICES_FILE, CACHE_DIR };

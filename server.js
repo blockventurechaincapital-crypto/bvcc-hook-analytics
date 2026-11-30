@@ -5,21 +5,49 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
 const { ethers } = require('./indexer/node_modules/ethers');
-const { CG_PLATFORM, priceAt, primePrices } = require('./price-history');
+const { CG_PLATFORM, priceAt, primePrices, CACHE_DIR } = require('./price-history');
 
 // PoolManager: read storage slots directly via extsload (Uniswap v4 standard)
 const PM_ABI = ['function extsload(bytes32 slot) external view returns (bytes32)'];
 
+// RPCs per chain: the .env value (one URL or a comma-separated list) first, then public
+// fallbacks. StaticJsonRpcProvider with a fixed chainId skips the eth_chainId probe that a plain
+// JsonRpcProvider sends on every new instance — under rate limiting that probe failed as
+// "could not detect network" and blanked the TVL of whole chains. Providers are reused and
+// rotate to the next RPC on error.
+const rpcList = (env, defaults) => [...new Set([...(env ? env.split(',').map(u => u.trim()).filter(Boolean) : []), ...defaults])];
 const CHAIN_RPC = {
-  arbitrum: { rpc: process.env.ARB_RPC  || 'https://arbitrum-one.public.blastapi.io', poolManager: '0x360e68faccca8ca495c1b759fd9eee466db9fb32' },
-  bsc:      { rpc: process.env.BSC_RPC  || 'https://bsc.publicnode.com',              poolManager: '0x28e2ea090877bf75740558f6bfb36a5ffee9e9df' },
-  base:     { rpc: process.env.BASE_RPC || 'https://base-rpc.publicnode.com',         poolManager: '0x498581ff718922c3f8e6a244956af099b2652b2b' },
-  ethereum: { rpc: process.env.ETH_RPC  || 'https://ethereum-rpc.publicnode.com',     poolManager: '0x000000000004444c5dc75cb358380d2e3de08a90' },
+  arbitrum: { chainId: 42161, rpcs: rpcList(process.env.ARB_RPC,  ['https://arb1.arbitrum.io/rpc', 'https://arbitrum-one.public.blastapi.io', 'https://arbitrum-one-rpc.publicnode.com']), poolManager: '0x360e68faccca8ca495c1b759fd9eee466db9fb32' },
+  bsc:      { chainId: 56,    rpcs: rpcList(process.env.BSC_RPC,  ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org', 'https://bsc.publicnode.com']),                 poolManager: '0x28e2ea090877bf75740558f6bfb36a5ffee9e9df' },
+  base:     { chainId: 8453,  rpcs: rpcList(process.env.BASE_RPC, ['https://base-rpc.publicnode.com', 'https://mainnet.base.org']),                                                   poolManager: '0x498581ff718922c3f8e6a244956af099b2652b2b' },
+  ethereum: { chainId: 1,     rpcs: rpcList(process.env.ETH_RPC,  ['https://ethereum-rpc.publicnode.com', 'https://eth.llamarpc.com']),                                              poolManager: '0x000000000004444c5dc75cb358380d2e3de08a90' },
 };
+const rpcState = {}; // chain -> { idx, provider }
+function getProvider(chain) {
+  const cfg = CHAIN_RPC[chain];
+  const st = rpcState[chain] ||= { idx: 0, provider: null };
+  if (!st.provider) st.provider = new ethers.providers.StaticJsonRpcProvider(cfg.rpcs[st.idx], cfg.chainId);
+  return st.provider;
+}
+function rotateProvider(chain) {
+  const cfg = CHAIN_RPC[chain];
+  const st = rpcState[chain] ||= { idx: 0, provider: null };
+  st.idx = (st.idx + 1) % cfg.rpcs.length;
+  st.provider = null;
+}
+/** Runs fn(provider) on the chain's current RPC, trying each other RPC once on failure. */
+async function withRpc(chain, fn) {
+  const n = CHAIN_RPC[chain].rpcs.length;
+  let lastErr;
+  for (let i = 0; i < n; i++) {
+    try { return await fn(getProvider(chain)); }
+    catch (e) { lastErr = e; rotateProvider(chain); }
+  }
+  throw lastErr;
+}
 
-// Pool state cache (1 min TTL)
+// Pool state cache (refresh schedule: see poolDueNow)
 const poolStateCache = {};
-const POOL_STATE_TTL = 60_000;
 
 // Current block cache per chain (30s TTL) — used for accurate timestamp estimation
 const currentBlockCache = {};
@@ -29,9 +57,7 @@ async function fetchCurrentBlock(chain) {
   const cached = currentBlockCache[chain];
   if (cached && Date.now() - cached.ts < CURRENT_BLOCK_TTL) return cached.block;
   try {
-    const cfg = CHAIN_RPC[chain];
-    const provider = new ethers.providers.JsonRpcProvider(cfg.rpc);
-    const block = await provider.getBlockNumber();
+    const block = await withRpc(chain, p => p.getBlockNumber());
     currentBlockCache[chain] = { block, ts: Date.now() };
     return block;
   } catch {
@@ -55,46 +81,66 @@ function sqrtPriceX96ToPrice(sqrtPriceX96, d0, d1) {
   } catch { return null; }
 }
 
+// Staggered refresh: pools are dealt round-robin into POOL_GROUPS groups (39 pools -> 8/8/8/8/7)
+// and only one group goes to the RPCs every POOL_TURN_MS, so each pool is re-read every
+// POOL_GROUPS x POOL_TURN_MS (10 min) and the public RPCs see a fraction of the load — TVL does
+// not need fresher data. A pool never read before is read at once; one whose turn was missed
+// (failed RPC) is re-read off-turn once older than a full round plus one turn.
+const POOL_GROUPS = 5;
+const POOL_TURN_MS = 2 * 60_000;
+const poolGroup = {};
+let poolGroupNext = 0;
+function poolDueNow(key, cached) {
+  if (!cached) return true;
+  const age = Date.now() - cached.ts;
+  if (age < POOL_TURN_MS) return false;
+  if (age > (POOL_GROUPS + 1) * POOL_TURN_MS) return true;
+  if (poolGroup[key] == null) poolGroup[key] = poolGroupNext++ % POOL_GROUPS;
+  return poolGroup[key] === Math.floor(Date.now() / POOL_TURN_MS) % POOL_GROUPS;
+}
+
 async function fetchPoolState(chain, poolId) {
   const key = `${chain}:${poolId}`;
   const cached = poolStateCache[key];
-  if (cached && Date.now() - cached.ts < POOL_STATE_TTL) return cached.data;
+  if (!poolDueNow(key, cached)) return cached.data;
 
   const cfg = CHAIN_RPC[chain];
   if (!cfg) return null;
   try {
-    const provider = new ethers.providers.JsonRpcProvider(cfg.rpc);
-    const pm = new ethers.Contract(cfg.poolManager, PM_ABI, provider);
+    return await withRpc(chain, async provider => {
+      const pm = new ethers.Contract(cfg.poolManager, PM_ABI, provider);
 
-    // POOLS_SLOT varies by PoolManager deployment — discover once per chain, then cache
-    const slots = chainPoolsSlot[chain] != null ? [chainPoolsSlot[chain]] : SLOTS_TO_TRY;
+      // POOLS_SLOT varies by PoolManager deployment — discover once per chain, then cache
+      const slots = chainPoolsSlot[chain] != null ? [chainPoolsSlot[chain]] : SLOTS_TO_TRY;
 
-    for (const poolsSlot of slots) {
-      const encoded = ethers.utils.defaultAbiCoder.encode(['bytes32', 'uint256'], [poolId, poolsSlot]);
-      const baseSlot = ethers.utils.keccak256(encoded);
-      const slot0Raw = await pm.extsload(baseSlot);
-      const sqrtPriceX96 = ethers.BigNumber.from(slot0Raw).mask(160);
+      for (const poolsSlot of slots) {
+        const encoded = ethers.utils.defaultAbiCoder.encode(['bytes32', 'uint256'], [poolId, poolsSlot]);
+        const baseSlot = ethers.utils.keccak256(encoded);
+        const slot0Raw = await pm.extsload(baseSlot);
+        const sqrtPriceX96 = ethers.BigNumber.from(slot0Raw).mask(160);
 
-      if (!sqrtPriceX96.isZero()) {
-        if (chainPoolsSlot[chain] == null) {
-          chainPoolsSlot[chain] = poolsSlot;
-          console.log(`[server] ${chain} POOLS_SLOT=${poolsSlot}`);
+        if (!sqrtPriceX96.isZero()) {
+          if (chainPoolsSlot[chain] == null) {
+            chainPoolsSlot[chain] = poolsSlot;
+            console.log(`[server] ${chain} POOLS_SLOT=${poolsSlot}`);
+          }
+          const liqSlot = ethers.utils.hexZeroPad(
+            ethers.BigNumber.from(baseSlot).add(3).toHexString(), 32
+          );
+          const liqRaw = await pm.extsload(liqSlot);
+          const liquidity = ethers.BigNumber.from(liqRaw).mask(128).toString();
+          const data = { sqrtPriceX96, liquidity };
+          poolStateCache[key] = { data, ts: Date.now() };
+          return data;
         }
-        const liqSlot = ethers.utils.hexZeroPad(
-          ethers.BigNumber.from(baseSlot).add(3).toHexString(), 32
-        );
-        const liqRaw = await pm.extsload(liqSlot);
-        const liquidity = ethers.BigNumber.from(liqRaw).mask(128).toString();
-        const data = { sqrtPriceX96, liquidity };
-        poolStateCache[key] = { data, ts: Date.now() };
-        return data;
       }
-    }
 
-    return null; // pool not initialized or slot not found
+      return null; // pool not initialized or slot not found
+    });
   } catch (e) {
     console.warn(`[server] poolState ${chain}:${poolId.slice(0, 10)}: ${e.message.slice(0, 80)}`);
-    return null;
+    // Every RPC failed: a slightly old state is far better than no TVL at all.
+    return cached?.data ?? null;
   }
 }
 
@@ -155,22 +201,45 @@ function v5PoolKey(p) {
 
 const NATIVE_SYMBOLS = { WBNB: 'bnb', BNB: 'bnb', WETH: 'eth', ETH: 'eth', WMATIC: 'matic' };
 
-// Price cache (5 min TTL)
+// Price cache (5 min TTL). CoinGecko's free tier rate-limits the server's IP (price-history
+// backfills share the quota) and then answers with an error body, which used to become ETH=$0
+// and BNB=$0 for 5 minutes — every TVL in USD turned null. Now: Coinbase as fallback, and a
+// failed fetch never overwrites good prices nor waits 5 minutes to retry.
 let priceCache = { data: null, ts: 0 };
+async function fetchJson(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+async function coinbaseSpot(base) {
+  const j = await fetchJson(`https://api.coinbase.com/v2/prices/${base}-USD/spot`);
+  return parseFloat(j?.data?.amount) || 0;
+}
 async function fetchPrices() {
   if (priceCache.data && Date.now() - priceCache.ts < 5 * 60_000) return priceCache.data;
+  let next = { bnb: 0, eth: 0, matic: 0 };
+  let source = 'coingecko';
   try {
-    const r = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=binancecoin,ethereum,matic-network&vs_currencies=usd');
-    const j = await r.json();
-    priceCache.data = {
-      bnb:   j['binancecoin']?.usd  || 0,
-      eth:   j['ethereum']?.usd     || 0,
-      matic: j['matic-network']?.usd || 0,
-    };
-    priceCache.ts = Date.now();
-    console.log(`[server] prices: BNB=$${priceCache.data.bnb} ETH=$${priceCache.data.eth}`);
+    const j = await fetchJson('https://api.coingecko.com/api/v3/simple/price?ids=binancecoin,ethereum,matic-network&vs_currencies=usd');
+    next = { bnb: j['binancecoin']?.usd || 0, eth: j['ethereum']?.usd || 0, matic: j['matic-network']?.usd || 0 };
   } catch (e) {
-    console.warn('[server] Price fetch failed:', e.message);
+    console.warn('[server] CoinGecko price fetch failed:', e.message);
+  }
+  if (!next.eth || !next.bnb) {
+    source = 'coinbase';
+    try {
+      const [eth, bnb] = await Promise.all([coinbaseSpot('ETH'), coinbaseSpot('BNB')]);
+      next.eth = next.eth || eth;
+      next.bnb = next.bnb || bnb;
+    } catch (e) {
+      console.warn('[server] Coinbase price fetch failed:', e.message);
+    }
+  }
+  if (next.eth && next.bnb) {
+    priceCache = { data: next, ts: Date.now() };
+    console.log(`[server] prices (${source}): BNB=$${next.bnb} ETH=$${next.eth}`);
+  } else {
+    // Keep the last good prices; retry on the next cycle instead of in 5 minutes.
     priceCache.data = priceCache.data || { bnb: 0, eth: 0, matic: 0 };
   }
   return priceCache.data;
@@ -383,13 +452,18 @@ function computePoolTVL(pool, latestSwap, prices) {
 }
 
 // Token logo cache — resolved once via CoinGecko, persisted to disk (survives restarts)
-const LOGOS_FILE = path.join(__dirname, 'token_logos.json');
-const tokenLogoCache = fs.existsSync(LOGOS_FILE)
-  ? JSON.parse(fs.readFileSync(LOGOS_FILE, 'utf8'))
-  : {};
+const LOGOS_FILE = path.join(CACHE_DIR, 'token_logos.json');
+const LEGACY_LOGOS_FILE = path.join(__dirname, 'token_logos.json'); // read-only fallback
+const tokenLogoCache = (() => {
+  for (const f of [LOGOS_FILE, LEGACY_LOGOS_FILE]) {
+    try { if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+  }
+  return {};
+})();
 // CG_PLATFORM (chain -> CoinGecko asset platform) is imported from ./price-history
 
 function saveLogoCache() {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
   fs.writeFileSync(LOGOS_FILE + '.tmp', JSON.stringify(tokenLogoCache, null, 2));
   fs.renameSync(LOGOS_FILE + '.tmp', LOGOS_FILE);
 }

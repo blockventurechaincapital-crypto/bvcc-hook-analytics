@@ -180,6 +180,12 @@ header{position:sticky;top:0;z-index:100;background:rgba(6,8,15,.93);backdrop-fi
 .hdr-nav{display:flex;align-items:center;gap:4px}
 .hdr-nav a{font-size:14px;font-weight:600;color:var(--text-muted);text-decoration:none;padding:5px 10px;border-radius:var(--r-sm);transition:all .2s;white-space:nowrap}
 .hdr-nav a:hover{color:var(--text);background:rgba(255,255,255,.05)}
+.hdr-dd{position:relative}
+.hdr-dd-btn{display:inline-flex;align-items:center;gap:5px;font-size:14px;font-weight:600;color:var(--text-muted);background:none;border:none;padding:5px 10px;border-radius:var(--r-sm);cursor:pointer;transition:all .2s;font-family:inherit}
+.hdr-dd-btn:hover,.hdr-dd.open .hdr-dd-btn{color:var(--text);background:rgba(255,255,255,.05)}
+.hdr-dd-menu{display:none;position:absolute;top:calc(100% + 4px);left:0;min-width:160px;padding:6px;background:var(--surface);border:1px solid var(--line-hi);border-radius:var(--r);box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:200}
+.hdr-dd:hover .hdr-dd-menu,.hdr-dd.open .hdr-dd-menu{display:block}
+.hdr-dd-menu a{display:flex;align-items:center;width:100%;box-sizing:border-box}
 .hdr-nav .deploy-link{color:var(--accent);border:1px solid rgba(212,175,55,.3);background:var(--accent-dim)}
 .hdr-nav .deploy-link:hover{border-color:var(--accent);background:rgba(212,175,55,.15)}
 .icon-btn{width:32px;height:32px;border-radius:var(--r-sm);border:1px solid var(--line);background:none;display:flex;align-items:center;justify-content:center;color:var(--text-muted);transition:all .2s}
@@ -498,7 +504,16 @@ footer{border-top:1px solid var(--line);padding:40px 0 28px;position:relative;z-
 
       <nav class="hdr-nav">
         <a href="https://blockventurechaincapital.com" data-i18n="hdr-home">Home</a>
-        <a href="https://blockventurechaincapital.com/BVCC-hook.html" data-i18n="hdr-hook">Hook</a>
+        <div class="hdr-dd" id="hdr-hook-dd">
+          <button type="button" class="hdr-dd-btn" onclick="document.getElementById('hdr-hook-dd').classList.toggle('open')" aria-haspopup="true">
+            <span data-i18n="hdr-hook">Hook</span>
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="hdr-dd-menu">
+            <a href="https://blockventurechaincapital.com/BVCC-hook-v5.html">Hook v5 <span class="vbadge vbadge-v5" style="margin-left:6px">new</span></a>
+            <a href="https://blockventurechaincapital.com/BVCC-hook.html">Hook v4.3</a>
+          </div>
+        </div>
         <a href="https://blockventurechaincapital.com/BVCC-hook.html#networks" class="deploy-link" data-i18n="hdr-deploy">Deploy</a>
       </nav>
 
@@ -2082,6 +2097,7 @@ function renderAll(){
 ══════════════════════════════════════════ */
 function openModal(){document.getElementById('modal-backdrop').classList.add('open')}
 function closeModal(){document.getElementById('modal-backdrop').classList.remove('open')}
+document.addEventListener('click',e=>{const d=document.getElementById('hdr-hook-dd');if(d&&!d.contains(e.target))d.classList.remove('open');});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeModal();closePoolModal();closeBotModal();closeVolModal();closeCreatePoolModal();}});
 
 /* ── VOLUME MODAL ── */
